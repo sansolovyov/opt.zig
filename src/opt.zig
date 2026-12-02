@@ -17,8 +17,10 @@
 //!
 //!   var opts = Options{};
 //!   var positionals_buf: [256][]const u8 = undefined;
-//!   const positionals = opt.parse(Options, &opts, args, &positionals_buf) catch |e| {
-//!       if (e == error.Help) opt.printUsage(Options, stdout);
+//!   var diag: opt.Diagnostics = .{};
+//!   const positionals = opt.parse(Options, &opts, args, &positionals_buf, &diag) catch |e| {
+//!       if (e == error.Help) return opt.printUsage(Options, stdout);
+//!       try diag.write(e, stderr);
 //!       return e;
 //!   };
 //!
@@ -29,26 +31,32 @@
 const std = @import("std");
 const scanner = @import("scanner.zig");
 const options = @import("options.zig");
+const parser = @import("parser.zig");
+const usage = @import("usage.zig");
 const errors = @import("errors.zig");
 
 pub const ParseError = errors.ParseError;
+pub const Diagnostics = errors.Diagnostics;
+pub const OptionName = errors.OptionName;
 
 /// Hooks that add no custom scalar types.
 pub const NoHooks = options.NoHooks;
 
+/// Fixed-capacity list for repeatable options (`-x a -x b`).
 pub fn Multi(comptime Elem: type, comptime capacity: usize) type {
     return options.Multi(Elem, capacity);
 }
 
 /// Parse one option value the way `parseWith(T, Hooks, ...)` would. Useful to share the
 /// exact CLI value rules with other config sources.
-pub fn parseValue(comptime T: type, comptime Hooks: type, text: []const u8) errors.ParseError!T {
+pub fn parseValue(comptime T: type, comptime Hooks: type, text: []const u8) ParseError!T {
     return options.parseValue(T, Hooks, text);
 }
 
-/// Parse args into opts struct. Returns remaining positional args in positionals_buf.
-pub fn parse(comptime T: type, opts: *T, args: []const []const u8, positionals_buf: [][]const u8) errors.ParseError![]const []const u8 {
-    return parseWith(T, NoHooks, opts, args, positionals_buf);
+/// Parse args into `opts`, which may be pre-filled (defaults, a config file). Returns the
+/// positional args, stored in `positionals_buf`. On error, `diag` (if given) tells where.
+pub fn parse(comptime T: type, opts: *T, args: []const []const u8, positionals_buf: [][]const u8, diag: ?*Diagnostics) ParseError![]const []const u8 {
+    return parseWith(T, NoHooks, opts, args, positionals_buf, diag);
 }
 
 /// Like `parse`, with custom scalar hooks. `Hooks` may declare:
@@ -58,404 +66,114 @@ pub fn parse(comptime T: type, opts: *T, args: []const []const u8, positionals_b
 ///
 /// `decodeScalar` is tried first for every value type; null falls back to built-in parsing
 /// (an error for types marked by `isScalar`). Field `meta.parse` still wins over hooks.
-pub fn parseWith(comptime T: type, comptime Hooks: type, opts: *T, args: []const []const u8, positionals_buf: [][]const u8) errors.ParseError![]const []const u8 {
-    comptime options.validateOptionStruct(T, Hooks);
-
-    var pos_idx: usize = 0;
-    var arg_scanner = scanner.ArgScanner.init(args, 0);
-    const resolver = options.OptionStructResolver(T, Hooks){};
-    while (arg_scanner.next(resolver)) |token| {
-        switch (token) {
-            .help => return errors.ParseError.Help,
-            .end_options => {},
-            .positional => |pos| try appendPositional(positionals_buf, &pos_idx, pos.value),
-            .option => |opt| {
-                const found = try setOption(T, Hooks, opts, opt);
-                if (!found) return errors.ParseError.UnknownOption;
-            },
-        }
-    }
-
-    return positionals_buf[0..pos_idx];
+pub fn parseWith(comptime T: type, comptime Hooks: type, opts: *T, args: []const []const u8, positionals_buf: [][]const u8, diag: ?*Diagnostics) ParseError![]const []const u8 {
+    if (diag) |d| d.* = .{};
+    var sc = scanner.ArgScanner.init(args);
+    var positionals: parser.Positionals = .{ .buf = positionals_buf };
+    try parser.parseLevel(Hooks, &.{T}, .{}, .{opts}, &sc, &positionals, diag);
+    return positionals.slice();
 }
 
-fn setOption(comptime T: type, comptime Hooks: type, opts: *T, opt: scanner.OptionToken) errors.ParseError!bool {
-    return switch (opt.key) {
-        .long => |name| if (opt.negated)
-            options.setNegated(T, Hooks, opts, name, opt.value)
-        else
-            options.setLong(T, Hooks, opts, name, opt.value),
-        .short => |short| options.setShort(T, Hooks, opts, short, opt.value),
-    };
+/// Print help for an option struct. Flush buffered writers afterwards.
+pub fn printUsage(comptime T: type, w: *std.Io.Writer) std.Io.Writer.Error!void {
+    return printUsageWith(T, NoHooks, w);
 }
 
-fn appendPositional(positionals_buf: [][]const u8, pos_idx: *usize, arg: []const u8) errors.ParseError!void {
-    if (pos_idx.* >= positionals_buf.len) return errors.ParseError.TooManyPositionals;
-    positionals_buf[pos_idx.*] = arg;
-    pos_idx.* += 1;
+/// Print help for an option struct parsed with `parseWith(T, Hooks, ...)`.
+pub fn printUsageWith(comptime T: type, comptime Hooks: type, w: *std.Io.Writer) std.Io.Writer.Error!void {
+    return w.writeAll(comptime usage.optionsHelp(T, Hooks));
 }
 
-const spaces = "                        "; // 24 spaces
-
-/// Print usage/help for opts struct
-pub fn printUsage(comptime T: type, writer: anytype) void {
-    printUsageWith(T, NoHooks, writer);
-}
-
-/// Print usage/help for an opts struct parsed with `parseWith(T, Hooks, ...)`.
-pub fn printUsageWith(comptime T: type, comptime Hooks: type, writer: anytype) void {
-    const has_about = @hasDecl(T, "about");
-
-    if (has_about) {
-        writer.print("{s}", .{T.about.name}) catch return;
-        if (@hasField(@TypeOf(T.about), "desc")) {
-            writer.print(" - {s}", .{T.about.desc}) catch return;
-        }
-        writer.writeAll("\n\n") catch return;
-        if (@hasField(@TypeOf(T.about), "usage")) {
-            writer.writeAll(T.about.usage) catch return;
-            writer.writeAll("\n") catch return;
-        }
-    }
-
-    writer.writeAll("Options:\n") catch return;
-    printFields(T, Hooks, writer);
-    writer.writeAll("  -h, --help                  Show this help\n") catch return;
-}
-
-fn typeName(comptime T: type, comptime Hooks: type) []const u8 {
-    if (T == []const u8) return "str";
-    if (@typeInfo(T) == .optional) return typeName(@typeInfo(T).optional.child, Hooks);
-    if (options.isCustomScalar(T, Hooks)) return shortTypeName(T);
-    if (options.listElemType(T)) |Elem| return typeName(Elem, Hooks);
-    if (@typeInfo(T) == .int or @typeInfo(T) == .float) return @typeName(T);
-    if (@typeInfo(T) == .@"enum") return "enum";
-    return "?";
-}
-
-/// Last segment of a type name: `std.Io.net.IpAddress` -> `IpAddress`.
-fn shortTypeName(comptime T: type) []const u8 {
-    const full = @typeName(T);
-    const start = if (comptime std.mem.lastIndexOfScalar(u8, full, '.')) |dot| dot + 1 else 0;
-    return full[start..];
-}
-
-fn commandPayloadType(comptime command_spec: anytype) type {
-    if (comptime @TypeOf(command_spec) == type) return command_spec;
-    return struct {
-        options: command_spec.options,
-        command_name: []const u8,
-        command_index: usize,
-        command: commandUnion(@field(command_spec, "commands")),
-    };
-}
-
-fn commandUnion(comptime commands: anytype) type {
-    const Commands = @TypeOf(commands);
-    const field_names = @typeInfo(Commands).@"struct".field_names;
-    comptime var field_types: [field_names.len]type = undefined;
-
-    inline for (field_names, 0..) |field_name, idx| {
-        field_types[idx] = commandPayloadType(@field(commands, field_name));
-    }
-
-    return @Union(.auto, std.meta.FieldEnum(Commands), field_names, &field_types, &@splat(.{}));
-}
-
-fn commandFound(comptime commands: anytype) type {
-    return struct {
-        command: commandUnion(commands),
-        command_name: []const u8,
-        command_index: usize,
-    };
-}
-
-fn commandNameMatches(field_name: []const u8, arg: []const u8) bool {
-    if (field_name.len != arg.len) return false;
-    for (field_name, arg) |f, a| {
-        const normalized = if (f == '_') '-' else f;
-        if (normalized != a) return false;
-    }
-    return true;
-}
-
-fn commandSpecIsBranch(comptime command_spec: anytype) bool {
-    return @TypeOf(command_spec) != type;
-}
-
-fn commandSpecOptions(comptime command_spec: anytype) type {
-    return if (commandSpecIsBranch(command_spec)) command_spec.options else command_spec;
-}
-
-fn specHooks(comptime spec: anytype) type {
-    return if (@hasField(@TypeOf(spec), "hooks")) spec.hooks else NoHooks;
-}
-
-fn validateCommandsAgainstScope(comptime commands: anytype, comptime Scope: type, comptime Hooks: type) void {
-    inline for (@typeInfo(@TypeOf(commands)).@"struct".field_names) |field_name| {
-        const command_spec = @field(commands, field_name);
-        const Opts = commandSpecOptions(command_spec);
-        options.validateNoDuplicatesBetween(Scope, Opts, Hooks);
-        if (comptime commandSpecIsBranch(command_spec)) {
-            validateCommandsAgainstScope(command_spec.commands, Scope, Hooks);
-        }
-    }
-}
-
-fn validateCommandTree(comptime commands: anytype, comptime Hooks: type) void {
-    inline for (@typeInfo(@TypeOf(commands)).@"struct".field_names) |field_name| {
-        const command_spec = @field(commands, field_name);
-        const Opts = commandSpecOptions(command_spec);
-        options.validateOptionStruct(Opts, Hooks);
-        if (comptime commandSpecIsBranch(command_spec)) {
-            validateCommandsAgainstScope(command_spec.commands, Opts, Hooks);
-            validateCommandTree(command_spec.commands, Hooks);
-        }
-    }
-}
-
-fn validateCommandParserSpec(comptime spec: anytype) void {
-    const Hooks = specHooks(spec);
-    options.validateOptionStruct(spec.global, Hooks);
-    validateCommandsAgainstScope(spec.commands, spec.global, Hooks);
-    validateCommandTree(spec.commands, Hooks);
-}
-
-fn VisibleResolver(comptime G: type, comptime Scope: type, comptime Hooks: type) type {
-    return struct {
-        pub fn longValueMode(_: @This(), name: []const u8) ?scanner.ValueMode {
-            return options.combineValueMode(
-                options.longValueMode(G, Hooks, name),
-                if (Scope != void) options.longValueMode(Scope, Hooks, name) else null,
-            );
-        }
-
-        pub fn longNegatable(_: @This(), name: []const u8) bool {
-            return options.longNegatable(G, Hooks, name) or
-                (Scope != void and options.longNegatable(Scope, Hooks, name));
-        }
-
-        pub fn shortValueMode(_: @This(), short: u8) ?scanner.ValueMode {
-            return options.combineValueMode(
-                options.shortValueMode(G, Hooks, short),
-                if (Scope != void) options.shortValueMode(Scope, Hooks, short) else null,
-            );
-        }
-    };
-}
-
-fn setOptionInVisible(
-    comptime G: type,
-    comptime Scope: type,
-    comptime Hooks: type,
-    global: *G,
-    scope: ?*Scope,
-    opt: scanner.OptionToken,
-) errors.ParseError!bool {
-    if (try setOption(G, Hooks, global, opt)) return true;
-    if (comptime Scope != void) return try setOption(Scope, Hooks, scope.?, opt);
-    return false;
-}
-
-fn parseRemainingInVisible(
-    comptime G: type,
-    comptime Scope: type,
-    comptime Hooks: type,
-    global: *G,
-    scope: *Scope,
-    arg_scanner: *scanner.ArgScanner,
-    positionals_buf: [][]const u8,
-    pos_idx: *usize,
-) errors.ParseError!void {
-    const resolver = VisibleResolver(G, Scope, Hooks){};
-    while (arg_scanner.next(resolver)) |token| {
-        switch (token) {
-            .help => return errors.ParseError.Help,
-            .end_options => {},
-            .positional => |pos| try appendPositional(positionals_buf, pos_idx, pos.value),
-            .option => |opt| {
-                const found = try setOptionInVisible(G, Scope, Hooks, global, scope, opt);
-                if (!found) return errors.ParseError.UnknownOption;
-            },
-        }
-    }
-}
-
-fn parseCommandIn(
-    comptime G: type,
-    comptime Scope: type,
-    comptime Hooks: type,
-    comptime commands: anytype,
-    global: *G,
-    scope: ?*Scope,
-    arg_scanner: *scanner.ArgScanner,
-    positionals_buf: [][]const u8,
-    pos_idx: *usize,
-) errors.ParseError!commandFound(commands) {
-    const command_fields = @typeInfo(@TypeOf(commands)).@"struct".field_names;
-
-    const resolver = VisibleResolver(G, Scope, Hooks){};
-    while (arg_scanner.next(resolver)) |token| {
-        switch (token) {
-            .help => return errors.ParseError.Help,
-            .end_options => return errors.ParseError.MissingCommand,
-            .option => |opt| {
-                const found = try setOptionInVisible(G, Scope, Hooks, global, scope, opt);
-                if (!found) return errors.ParseError.UnknownOption;
-            },
-            .positional => |pos| {
-                inline for (command_fields) |field_name| {
-                    if (commandNameMatches(field_name, pos.value)) {
-                        const command_spec = @field(commands, field_name);
-                        if (comptime commandSpecIsBranch(command_spec)) {
-                            var branch_options = command_spec.options{};
-                            const child = try parseCommandIn(G, command_spec.options, Hooks, command_spec.commands, global, &branch_options, arg_scanner, positionals_buf, pos_idx);
-                            const payload: commandPayloadType(command_spec) = .{
-                                .options = branch_options,
-                                .command_name = child.command_name,
-                                .command_index = child.command_index,
-                                .command = child.command,
-                            };
-                            return .{
-                                .command = @unionInit(commandUnion(commands), field_name, payload),
-                                .command_name = pos.value,
-                                .command_index = pos.index,
-                            };
-                        } else {
-                            var command_options = command_spec{};
-                            try parseRemainingInVisible(G, command_spec, Hooks, global, &command_options, arg_scanner, positionals_buf, pos_idx);
-                            return .{
-                                .command = @unionInit(commandUnion(commands), field_name, command_options),
-                                .command_name = pos.value,
-                                .command_index = pos.index,
-                            };
-                        }
-                    }
-                }
-                return errors.ParseError.UnknownCommand;
-            },
-        }
-    }
-
-    return errors.ParseError.MissingCommand;
-}
-
+/// Parser for global options plus one or more command levels:
+///
+///   opt.CommandParser(.{
+///       .name = "app",                      // optional, for the usage line
+///       .global = Global,                   // options visible everywhere
+///       .hooks = Hooks,                     // optional custom scalar hooks
+///       .commands = .{
+///           .build = BuildOpts,             // leaf command
+///           .service = .{ .options = ServiceOpts, .commands = .{ .restart = RestartOpts } },
+///       },
+///   })
+///
+/// A command's options are visible after its name, together with the global options.
+/// An options struct may declare `pub const about = .{ .desc = "..." }` for help.
 pub fn CommandParser(comptime spec: anytype) type {
+    const Hooks = if (@hasField(@TypeOf(spec), "hooks")) spec.hooks else NoHooks;
+    comptime parser.validateTree(Hooks, &.{spec.global}, spec.commands, 0);
+
     return struct {
-        comptime {
-            validateCommandParserSpec(spec);
-        }
-
-        const Self = @This();
-        const Hooks = specHooks(spec);
-
         pub const Global = spec.global;
-        pub const Command = commandUnion(spec.commands);
+        pub const Command = parser.CommandUnion(spec.commands);
 
         pub const Result = struct {
-            global: Global,
             command: Command,
             command_name: []const u8,
             command_index: usize,
             positionals: []const []const u8,
         };
 
-        pub fn parse(args: []const []const u8, positionals_buf: [][]const u8) errors.ParseError!Result {
-            var global = Global{};
-            var arg_scanner = scanner.ArgScanner.init(args, 0);
-            var pos_idx: usize = 0;
-            const found = try parseCommandIn(Global, void, Hooks, spec.commands, &global, null, &arg_scanner, positionals_buf, &pos_idx);
+        /// Parse args into `global`, which may be pre-filled (defaults, a config file), and
+        /// the selected command. On error, `diag` (if given) tells where; on `error.Help`,
+        /// `diag.commandPath()` is the command whose help was asked for.
+        pub fn parse(global: *Global, args: []const []const u8, positionals_buf: [][]const u8, diag: ?*Diagnostics) ParseError!Result {
+            if (diag) |d| d.* = .{};
+            var sc = scanner.ArgScanner.init(args);
+            var positionals: parser.Positionals = .{ .buf = positionals_buf };
+            const found = try parser.parseLevel(Hooks, &.{Global}, spec.commands, .{global}, &sc, &positionals, diag);
             return .{
-                .global = global,
                 .command = found.command,
-                .command_name = found.command_name,
-                .command_index = found.command_index,
-                .positionals = positionals_buf[0..pos_idx],
+                .command_name = found.name,
+                .command_index = found.index,
+                .positionals = positionals.slice(),
             };
         }
 
-        pub fn printUsage(writer: anytype) void {
-            if (@hasField(@TypeOf(spec), "name")) {
-                writer.print("Usage: {s} <command> [options]\n\n", .{spec.name}) catch return;
-            }
-            writer.writeAll("Commands:\n") catch return;
-            inline for (@typeInfo(@TypeOf(spec.commands)).@"struct".field_names) |field_name| {
-                writer.writeAll("  ") catch return;
-                writeKebab(writer, field_name) catch return;
-                writer.writeAll("\n") catch return;
-            }
-            writer.writeAll("\nGlobal options:\n") catch return;
-            printFields(Global, Hooks, writer);
+        pub const PrintError = std.Io.Writer.Error || error{UnknownCommand};
+
+        /// Print help for the command at `path` (names as typed; empty for the top level).
+        pub fn printUsage(path: []const []const u8, w: *std.Io.Writer) PrintError!void {
+            return printNode(spec.commands, &.{}, path, w);
         }
 
-        pub fn printCommandUsage(comptime tag: std.meta.Tag(Command), writer: anytype) void {
-            const command_spec = @field(spec.commands, @tagName(tag));
-            printFields(commandSpecOptions(command_spec), Hooks, writer);
+        fn printNode(comptime commands: anytype, comptime prefix: []const []const u8, path: []const []const u8, w: *std.Io.Writer) PrintError!void {
+            if (path.len == 0) return w.writeAll(comptime usage.commandHelp(spec, Hooks, prefix));
+            inline for (comptime parser.commandNames(commands)) |name| {
+                if (options.spellingMatches(name, path[0])) {
+                    const node = @field(commands, name);
+                    const here = prefix ++ &[_][]const u8{name};
+                    if (comptime parser.isBranch(node)) return printNode(node.commands, here, path[1..], w);
+                    if (path.len > 1) return error.UnknownCommand;
+                    return w.writeAll(comptime usage.commandHelp(spec, Hooks, here));
+                }
+            }
+            return error.UnknownCommand;
         }
     };
-}
-
-fn writeKebab(writer: anytype, name: []const u8) !void {
-    for (name) |c| try writer.writeByte(if (c == '_') '-' else c);
-}
-
-fn printFields(comptime T: type, comptime Hooks: type, writer: anytype) void {
-    inline for (comptime options.leaves(T, Hooks)) |leaf| {
-        const FieldType = options.LeafType(leaf);
-        const short = comptime options.leafShort(leaf);
-        const help: ?[]const u8 = comptime if (options.hasMeta(leaf.Owner, leaf.field, "help"))
-            options.metaValue(leaf.Owner, leaf.field, "help")
-        else
-            null;
-        const type_name = comptime typeName(FieldType, Hooks);
-        const takes_value = comptime !options.isFlagType(FieldType);
-
-        writer.writeAll("  ") catch return;
-
-        if (short) |s| {
-            writer.print("-{c}, ", .{s}) catch return;
-        } else {
-            writer.writeAll("    ") catch return;
-        }
-
-        writer.writeAll("--") catch return;
-        writeKebab(writer, leaf.name) catch return;
-
-        if (takes_value) {
-            writer.print(" <{s}>", .{type_name}) catch return;
-        }
-
-        const name_len = leaf.name.len + 2 + (if (takes_value) type_name.len + 3 else 0);
-        const pad = if (name_len < 24) 24 - name_len else 1;
-        writer.writeAll(spaces[0..pad]) catch return;
-
-        if (help) |h| {
-            writer.writeAll(h) catch return;
-        }
-
-        if (comptime options.leafDefault(T, leaf)) |def| {
-            if (FieldType == bool or options.isCustomScalar(FieldType, Hooks)) {
-                // skip
-            } else if (FieldType == []const u8) {
-                writer.print(" (default: {s})", .{def}) catch return;
-            } else if (@typeInfo(FieldType) == .optional) {
-                // skip
-            } else if (@typeInfo(FieldType) == .int or @typeInfo(FieldType) == .float) {
-                writer.print(" (default: {d})", .{def}) catch return;
-            } else if (@typeInfo(FieldType) == .@"enum") {
-                writer.print(" (default: {s})", .{@tagName(def)}) catch return;
-            }
-        }
-
-        writer.writeAll("\n") catch return;
-    }
 }
 
 // ============ Tests ============
 
 fn parseNoPositionals(comptime T: type, opts: *T, args: []const []const u8) errors.ParseError!void {
     var positionals: [0][]const u8 = .{};
-    _ = try parse(T, opts, args, &positionals);
+    _ = try parse(T, opts, args, &positionals, null);
+}
+
+fn TestParsed(comptime Cli: type) type {
+    return struct {
+        global: Cli.Global,
+        command: Cli.Command,
+        command_name: []const u8,
+        command_index: usize,
+        positionals: []const []const u8,
+    };
+}
+
+/// `Cli.parse` with a default-initialized global, returned alongside the result.
+fn parseCli(comptime Cli: type, args: []const []const u8, positionals_buf: [][]const u8) errors.ParseError!TestParsed(Cli) {
+    var global: Cli.Global = .{};
+    const r = try Cli.parse(&global, args, positionals_buf, null);
+    return .{ .global = global, .command = r.command, .command_name = r.command_name, .command_index = r.command_index, .positionals = r.positionals };
 }
 
 test "parse basic options" {
@@ -501,11 +219,51 @@ test "parse returns positional args" {
 
     var opts = Opts{};
     var positionals: [256][]const u8 = undefined;
-    const rest = try parse(Opts, &opts, &.{ "-v", "file1", "file2" }, &positionals);
+    const rest = try parse(Opts, &opts, &.{ "-v", "file1", "file2" }, &positionals, null);
 
     try std.testing.expect(opts.verbose);
     try std.testing.expectEqual(@as(usize, 2), rest.len);
     try std.testing.expectEqualStrings("file1", rest[0]);
+}
+
+test "empty positional arguments are preserved before and after double dash" {
+    const Opts = struct {};
+    var opts = Opts{};
+    var positionals: [4][]const u8 = undefined;
+    const rest = try parse(Opts, &opts, &.{ "", "file", "--", "", "" }, &positionals, null);
+
+    try std.testing.expectEqual(@as(usize, 4), rest.len);
+    try std.testing.expectEqualStrings("", rest[0]);
+    try std.testing.expectEqualStrings("file", rest[1]);
+    try std.testing.expectEqualStrings("", rest[2]);
+    try std.testing.expectEqualStrings("", rest[3]);
+
+    var diag: Diagnostics = .{};
+    try std.testing.expectError(error.TooManyPositionals, parse(Opts, &opts, &.{ "--", "" }, positionals[0..0], &diag));
+    try std.testing.expectEqual(@as(?usize, 1), diag.arg_index);
+    try std.testing.expectEqualStrings("", diag.value.?);
+}
+
+test "empty option values are not missing values" {
+    const Opts = struct {
+        text: []const u8 = "default",
+        count: u32 = 1,
+        pub const meta = .{ .text = .{ .short = 't' } };
+    };
+
+    const cases = [_][]const []const u8{
+        &.{ "--text", "" },
+        &.{"--text="},
+        &.{ "-t", "" },
+    };
+    for (cases) |args| {
+        var opts = Opts{};
+        try parseNoPositionals(Opts, &opts, args);
+        try std.testing.expectEqualStrings("", opts.text);
+    }
+
+    var opts = Opts{};
+    try std.testing.expectError(error.InvalidValue, parseNoPositionals(Opts, &opts, &.{ "--count", "" }));
 }
 
 test "positionals use caller-owned storage" {
@@ -515,18 +273,18 @@ test "positionals use caller-owned storage" {
 
     var first_opts = Opts{};
     var first_buf: [2][]const u8 = undefined;
-    const first = try parse(Opts, &first_opts, &.{ "one", "two" }, &first_buf);
+    const first = try parse(Opts, &first_opts, &.{ "one", "two" }, &first_buf, null);
 
     var second_opts = Opts{};
     var second_buf: [1][]const u8 = undefined;
-    _ = try parse(Opts, &second_opts, &.{"other"}, &second_buf);
+    _ = try parse(Opts, &second_opts, &.{"other"}, &second_buf, null);
 
     try std.testing.expectEqualStrings("one", first[0]);
     try std.testing.expectEqualStrings("two", first[1]);
 
     var too_small_opts = Opts{};
     var too_small: [1][]const u8 = undefined;
-    try std.testing.expectError(errors.ParseError.TooManyPositionals, parse(Opts, &too_small_opts, &.{ "one", "two" }, &too_small));
+    try std.testing.expectError(errors.ParseError.TooManyPositionals, parse(Opts, &too_small_opts, &.{ "one", "two" }, &too_small, null));
 }
 
 test "help flag returns error" {
@@ -555,7 +313,7 @@ test "printUsage output" {
 
     var buf: [2048]u8 = undefined;
     var writer = std.Io.Writer.fixed(&buf);
-    printUsage(Opts, &writer);
+    try printUsage(Opts, &writer);
     const output = writer.buffered();
 
     try std.testing.expect(std.mem.indexOf(u8, output, "zg - Fast search and replace") != null);
@@ -576,7 +334,7 @@ test "printUsage reflects field types and defaults" {
 
     var buf: [2048]u8 = undefined;
     var writer = std.Io.Writer.fixed(&buf);
-    printUsage(Opts, &writer);
+    try printUsage(Opts, &writer);
     const output = writer.buffered();
 
     try std.testing.expect(std.mem.indexOf(u8, output, "--label <str>") != null);
@@ -610,18 +368,18 @@ test "CommandParser usage output" {
 
     var buf: [2048]u8 = undefined;
     var writer = std.Io.Writer.fixed(&buf);
-    Cli.printUsage(&writer);
+    try Cli.printUsage(&.{}, &writer);
     try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "Usage: myapp <command> [options]") != null);
     try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "  build\n  service\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "-v, --verbose") != null);
 
     writer = std.Io.Writer.fixed(&buf);
-    Cli.printCommandUsage(.build, &writer);
+    try Cli.printUsage(&.{"build"}, &writer);
     try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "--jobs <u8>") != null);
     try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "(default: 1)") != null);
 
     writer = std.Io.Writer.fixed(&buf);
-    Cli.printCommandUsage(.service, &writer);
+    try Cli.printUsage(&.{"service"}, &writer);
     try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "--name <str>") != null);
     try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "(default: default)") != null);
 }
@@ -689,7 +447,7 @@ test "CommandParser finds command after valued global option" {
     });
 
     var positionals: [256][]const u8 = undefined;
-    const parsed = try Cli.parse(&.{ "--service", "cam", "restart", "--force", "pos" }, &positionals);
+    const parsed = try parseCli(Cli, &.{ "--service", "cam", "restart", "--force", "pos" }, &positionals);
     try std.testing.expectEqualStrings("cam", parsed.global.service);
     try std.testing.expectEqualStrings("restart", parsed.command_name);
     try std.testing.expectEqual(@as(usize, 2), parsed.command_index);
@@ -700,18 +458,18 @@ test "CommandParser finds command after valued global option" {
     try std.testing.expectEqual(@as(usize, 1), parsed.positionals.len);
     try std.testing.expectEqualStrings("pos", parsed.positionals[0]);
 
-    const combined = try Cli.parse(&.{ "restart", "-vf" }, &positionals);
+    const combined = try parseCli(Cli, &.{ "restart", "-vf" }, &positionals);
     try std.testing.expect(combined.global.verbose);
     try std.testing.expect(combined.command.restart.force);
 
-    const stopped = try Cli.parse(&.{ "restart", "--", "--force", "pos" }, &positionals);
+    const stopped = try parseCli(Cli, &.{ "restart", "--", "--force", "pos" }, &positionals);
     try std.testing.expect(!stopped.command.restart.force);
     try std.testing.expectEqual(@as(usize, 2), stopped.positionals.len);
     try std.testing.expectEqualStrings("--force", stopped.positionals[0]);
     try std.testing.expectEqualStrings("pos", stopped.positionals[1]);
 
-    try std.testing.expectError(errors.ParseError.MissingCommand, Cli.parse(&.{ "--", "restart" }, &positionals));
-    try std.testing.expectError(errors.ParseError.Help, Cli.parse(&.{"--help"}, &positionals));
+    try std.testing.expectError(errors.ParseError.MissingCommand, parseCli(Cli, &.{ "--", "restart" }, &positionals));
+    try std.testing.expectError(errors.ParseError.Help, parseCli(Cli, &.{"--help"}, &positionals));
 }
 
 test "CommandParser supports nested command groups" {
@@ -744,7 +502,7 @@ test "CommandParser supports nested command groups" {
     });
 
     var positionals: [256][]const u8 = undefined;
-    const parsed = try Cli.parse(&.{ "--verbose", "service", "--name", "cam", "restart", "--force", "pos1" }, &positionals);
+    const parsed = try parseCli(Cli, &.{ "--verbose", "service", "--name", "cam", "restart", "--force", "pos1" }, &positionals);
     try std.testing.expect(parsed.global.verbose);
     try std.testing.expectEqualStrings("service", parsed.command_name);
     try std.testing.expectEqual(@as(usize, 1), parsed.command_index);
@@ -762,9 +520,9 @@ test "CommandParser supports nested command groups" {
     try std.testing.expectEqual(@as(usize, 1), parsed.positionals.len);
     try std.testing.expectEqualStrings("pos1", parsed.positionals[0]);
 
-    try std.testing.expectError(errors.ParseError.MissingCommand, Cli.parse(&.{ "service", "--", "restart" }, &positionals));
-    try std.testing.expectError(errors.ParseError.UnknownOption, Cli.parse(&.{ "service", "--force", "restart" }, &positionals));
-    try std.testing.expectError(errors.ParseError.UnknownOption, Cli.parse(&.{ "service", "restart", "--name", "cam" }, &positionals));
+    try std.testing.expectError(errors.ParseError.MissingCommand, parseCli(Cli, &.{ "service", "--", "restart" }, &positionals));
+    try std.testing.expectError(errors.ParseError.UnknownOption, parseCli(Cli, &.{ "service", "--force", "restart" }, &positionals));
+    try std.testing.expectError(errors.ParseError.UnknownOption, parseCli(Cli, &.{ "service", "restart", "--name", "cam" }, &positionals));
 }
 
 test "CommandParser rejects command options before the command name" {
@@ -779,8 +537,8 @@ test "CommandParser rejects command options before the command name" {
     });
 
     var positionals: [256][]const u8 = undefined;
-    try std.testing.expectError(errors.ParseError.UnknownOption, Cli.parse(&.{ "--force", "restart" }, &positionals));
-    try std.testing.expectError(errors.ParseError.UnknownOption, Cli.parse(&.{ "-f", "restart" }, &positionals));
+    try std.testing.expectError(errors.ParseError.UnknownOption, parseCli(Cli, &.{ "--force", "restart" }, &positionals));
+    try std.testing.expectError(errors.ParseError.UnknownOption, parseCli(Cli, &.{ "-f", "restart" }, &positionals));
 }
 
 test "CommandParser allows sibling commands to reuse option spelling" {
@@ -802,10 +560,10 @@ test "CommandParser allows sibling commands to reuse option spelling" {
     });
 
     var positionals: [256][]const u8 = undefined;
-    const build = try Cli.parse(&.{ "build", "-x", "zig-out" }, &positionals);
+    const build = try parseCli(Cli, &.{ "build", "-x", "zig-out" }, &positionals);
     try std.testing.expectEqualStrings("zig-out", build.command.build.output);
 
-    const status = try Cli.parse(&.{ "status", "-x" }, &positionals);
+    const status = try parseCli(Cli, &.{ "status", "-x" }, &positionals);
     try std.testing.expect(status.command.status.execute);
 }
 
@@ -843,7 +601,7 @@ test "trailing options after positionals" {
     var opts = Opts{};
     var positionals: [256][]const u8 = undefined;
     // ship --sudo zig-out/bin/wizig:/usr/bin/wizig ygs --restart 'sudo systemctl restart wizig'
-    const rest = try parse(Opts, &opts, &.{ "--sudo", "src:dst", "ygs", "--restart", "cmd" }, &positionals);
+    const rest = try parse(Opts, &opts, &.{ "--sudo", "src:dst", "ygs", "--restart", "cmd" }, &positionals, null);
 
     try std.testing.expect(opts.sudo);
     try std.testing.expectEqualStrings("cmd", opts.restart); // parsed even after positional
@@ -860,7 +618,7 @@ test "double dash stops option parsing" {
 
     var opts = Opts{};
     var positionals: [256][]const u8 = undefined;
-    const rest = try parse(Opts, &opts, &.{ "-v", "--", "-not-an-option", "file" }, &positionals);
+    const rest = try parse(Opts, &opts, &.{ "-v", "--", "-not-an-option", "file" }, &positionals, null);
 
     try std.testing.expect(opts.verbose);
     try std.testing.expectEqual(@as(usize, 2), rest.len);
@@ -901,7 +659,7 @@ test "negated options do not consume following positionals or commands" {
 
     var opts = Opts{};
     var positionals: [256][]const u8 = undefined;
-    const rest = try parse(Opts, &opts, &.{ "--no-config", "file" }, &positionals);
+    const rest = try parse(Opts, &opts, &.{ "--no-config", "file" }, &positionals, null);
 
     try std.testing.expectEqual(@as(?[]const u8, null), opts.config);
     try std.testing.expectEqual(@as(usize, 1), rest.len);
@@ -917,7 +675,7 @@ test "negated options do not consume following positionals or commands" {
     });
 
     var command_positionals: [256][]const u8 = undefined;
-    const parsed = try Cli.parse(&.{ "--no-config", "run" }, &command_positionals);
+    const parsed = try parseCli(Cli, &.{ "--no-config", "run" }, &command_positionals);
     try std.testing.expectEqual(@as(?[]const u8, null), parsed.global.config);
     try std.testing.expectEqualStrings("run", parsed.command_name);
 }
@@ -1011,7 +769,7 @@ test "flag_value before command does not consume command name" {
     });
 
     var positionals: [2][]const u8 = undefined;
-    const parsed = try Cli.parse(&.{ "--compress", "run" }, &positionals);
+    const parsed = try parseCli(Cli, &.{ "--compress", "run" }, &positionals);
 
     try std.testing.expectEqual(Compress.on, parsed.global.compress);
     try std.testing.expectEqualStrings("run", parsed.command_name);
@@ -1050,7 +808,7 @@ test "flag_value followed by other flags" {
     {
         var opts = Opts{};
         var positionals: [2][]const u8 = undefined;
-        const rest = try parse(Opts, &opts, &.{ "--compress", "file" }, &positionals);
+        const rest = try parse(Opts, &opts, &.{ "--compress", "file" }, &positionals, null);
         try std.testing.expectEqual(Compress.on, opts.compress);
         try std.testing.expectEqual(@as(usize, 1), rest.len);
         try std.testing.expectEqualStrings("file", rest[0]);
@@ -1060,7 +818,7 @@ test "flag_value followed by other flags" {
     {
         var opts = Opts{};
         var positionals: [2][]const u8 = undefined;
-        const rest = try parse(Opts, &opts, &.{ "-c", "file" }, &positionals);
+        const rest = try parse(Opts, &opts, &.{ "-c", "file" }, &positionals, null);
         try std.testing.expectEqual(Compress.on, opts.compress);
         try std.testing.expectEqual(@as(usize, 1), rest.len);
         try std.testing.expectEqualStrings("file", rest[0]);
@@ -1173,7 +931,7 @@ test "hyphenated positional not treated as option" {
     {
         var opts = Opts{};
         var positionals: [256][]const u8 = undefined;
-        const rest = try parse(Opts, &opts, &.{"metabase-enterprise"}, &positionals);
+        const rest = try parse(Opts, &opts, &.{"metabase-enterprise"}, &positionals, null);
         try std.testing.expectEqualStrings("", opts.exclude); // -e not triggered
         try std.testing.expectEqual(@as(usize, 1), rest.len);
         try std.testing.expectEqualStrings("metabase-enterprise", rest[0]);
@@ -1183,7 +941,7 @@ test "hyphenated positional not treated as option" {
     {
         var opts = Opts{};
         var positionals: [256][]const u8 = undefined;
-        const rest = try parse(Opts, &opts, &.{ "-v", "metabase-enterprise" }, &positionals);
+        const rest = try parse(Opts, &opts, &.{ "-v", "metabase-enterprise" }, &positionals, null);
         try std.testing.expect(opts.verbose);
         try std.testing.expectEqualStrings("", opts.exclude);
         try std.testing.expectEqual(@as(usize, 1), rest.len);
@@ -1194,7 +952,7 @@ test "hyphenated positional not treated as option" {
     {
         var opts = Opts{};
         var positionals: [256][]const u8 = undefined;
-        const rest = try parse(Opts, &opts, &.{ "-e", "pattern", "metabase-enterprise" }, &positionals);
+        const rest = try parse(Opts, &opts, &.{ "-e", "pattern", "metabase-enterprise" }, &positionals, null);
         try std.testing.expectEqualStrings("pattern", opts.exclude);
         try std.testing.expectEqual(@as(usize, 1), rest.len);
         try std.testing.expectEqualStrings("metabase-enterprise", rest[0]);
@@ -1277,7 +1035,7 @@ test "combined short flags GNU-style" {
     {
         var opts = Opts{};
         var positionals: [256][]const u8 = undefined;
-        const rest = try parse(Opts, &opts, &.{ "-vf", "file1", "file2" }, &positionals);
+        const rest = try parse(Opts, &opts, &.{ "-vf", "file1", "file2" }, &positionals, null);
         try std.testing.expect(opts.verbose);
         try std.testing.expect(opts.force);
         try std.testing.expectEqual(@as(usize, 2), rest.len);
@@ -1455,12 +1213,12 @@ test "printUsage flattens nested options with effective defaults" {
 
     var buf: [2048]u8 = undefined;
     var writer = std.Io.Writer.fixed(&buf);
-    printUsageWith(Opts, TestHooks, &writer);
+    try printUsageWith(Opts, TestHooks, &writer);
     const output = writer.buffered();
 
     try std.testing.expect(std.mem.indexOf(u8, output, "--rs-readout-ms <f32>") != null);
     try std.testing.expect(std.mem.indexOf(u8, output, "Sensor readout (default: 8.5)") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, "--rs-bands ") != null);
+    try std.testing.expect(std.mem.indexOf(u8, output, "--rs-bands\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, output, "--dest <TestEndpoint>") != null);
     try std.testing.expect(std.mem.indexOf(u8, output, "--count <u16>") != null);
 }
@@ -1479,26 +1237,19 @@ test "CommandParser supports nested options and hooks" {
     });
 
     var positionals: [4][]const u8 = undefined;
-    const parsed = try Cli.parse(&.{ "--net-dest", "h:5", "run", "-s", "0.5" }, &positionals);
+    const parsed = try parseCli(Cli, &.{ "--net-dest", "h:5", "run", "-s", "0.5" }, &positionals);
     try std.testing.expectEqual(@as(u16, 5), parsed.global.net.dest.?.port);
     try std.testing.expectEqual(@as(f32, 0.5), parsed.command.run.scale);
 
     var buf: [1024]u8 = undefined;
     var writer = std.Io.Writer.fixed(&buf);
-    Cli.printUsage(&writer);
+    try Cli.printUsage(&.{}, &writer);
     try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "--net-dest <TestEndpoint>") != null);
-}
-
-test "overlong option names do not match truncated names" {
-    const Opts = struct { a: bool = false };
-    var opts = Opts{};
-    const long = "--" ++ @as([scanner.max_name_len + 1]u8, @splat('a'));
-    try std.testing.expectError(errors.ParseError.UnknownOption, parseNoPositionals(Opts, &opts, &.{long}));
 }
 
 fn parseWithNoPositionals(comptime T: type, comptime Hooks: type, opts: *T, args: []const []const u8) errors.ParseError!void {
     var positionals: [0][]const u8 = .{};
-    _ = try parseWith(T, Hooks, opts, args, &positionals);
+    _ = try parseWith(T, Hooks, opts, args, &positionals, null);
 }
 
 test "meta parse returning error union of optional keeps null in optional field" {
@@ -1555,7 +1306,7 @@ test "optional bool is a tri-state flag" {
     {
         var opts = Opts{};
         var positionals: [1][]const u8 = undefined;
-        const rest = try parse(Opts, &opts, &.{ "--color", "file" }, &positionals);
+        const rest = try parse(Opts, &opts, &.{ "--color", "file" }, &positionals, null);
         try std.testing.expectEqual(@as(?bool, true), opts.color);
         try std.testing.expectEqual(@as(usize, 1), rest.len);
     }
@@ -1572,8 +1323,8 @@ test "optional bool is a tri-state flag" {
 
     var buf: [512]u8 = undefined;
     var writer = std.Io.Writer.fixed(&buf);
-    printUsage(Opts, &writer);
-    try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "-c, --color ") != null);
+    try printUsage(Opts, &writer);
+    try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "-c, --color\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "<") == null);
 }
 
@@ -1623,7 +1374,7 @@ test "CommandParser negation resolves across visible scopes" {
     });
 
     var positionals: [1][]const u8 = undefined;
-    const parsed = try Cli.parse(&.{ "run", "--no-cache", "--no-wait" }, &positionals);
+    const parsed = try parseCli(Cli, &.{ "run", "--no-cache", "--no-wait" }, &positionals);
     try std.testing.expect(!parsed.global.cache);
     try std.testing.expect(parsed.command.run.no_wait);
 }
@@ -1635,11 +1386,161 @@ test "CommandParser usage prints kebab command names" {
     });
 
     var positionals: [1][]const u8 = undefined;
-    _ = try Cli.parse(&.{"dry-run"}, &positionals);
+    _ = try parseCli(Cli, &.{"dry-run"}, &positionals);
 
     var buf: [512]u8 = undefined;
     var writer = std.Io.Writer.fixed(&buf);
-    Cli.printUsage(&writer);
+    try Cli.printUsage(&.{}, &writer);
     try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "  dry-run\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "dry_run") == null);
+}
+
+test "Diagnostics point at the failing argument" {
+    const Opts = struct {
+        port: u16 = 0,
+        verbose: bool = false,
+        pub const meta = .{ .port = .{ .short = 'p' }, .verbose = .{ .short = 'v' } };
+    };
+
+    var diag: Diagnostics = .{};
+    var opts = Opts{};
+    var positionals: [1][]const u8 = undefined;
+    var buf: [128]u8 = undefined;
+
+    const Case = struct { args: []const []const u8, err: ParseError, index: ?usize, message: []const u8 };
+    const cases = [_]Case{
+        .{ .args = &.{ "-v", "--port", "big" }, .err = error.InvalidValue, .index = 1, .message = "invalid value 'big' for --port" },
+        .{ .args = &.{ "-v", "-pbig" }, .err = error.InvalidValue, .index = 1, .message = "invalid value 'big' for -p" },
+        .{ .args = &.{"--prot=1"}, .err = error.UnknownOption, .index = 0, .message = "unknown option --prot" },
+        .{ .args = &.{"-vx"}, .err = error.UnknownOption, .index = 0, .message = "unknown option -x" },
+        .{ .args = &.{"--port"}, .err = error.MissingValue, .index = 0, .message = "missing value for --port" },
+        .{ .args = &.{"--verbose=yes"}, .err = error.InvalidValue, .index = 0, .message = "invalid value 'yes' for --verbose" },
+        .{ .args = &.{ "a", "b" }, .err = error.TooManyPositionals, .index = 1, .message = "unexpected argument 'b'" },
+    };
+    for (cases) |case| {
+        try std.testing.expectError(case.err, parse(Opts, &opts, case.args, &positionals, &diag));
+        try std.testing.expectEqual(case.index, diag.arg_index);
+        var writer = std.Io.Writer.fixed(&buf);
+        try diag.write(case.err, &writer);
+        try std.testing.expectEqualStrings(case.message, writer.buffered());
+    }
+
+    // A successful parse resets stale diagnostics.
+    _ = try parse(Opts, &opts, &.{"-v"}, &positionals, &diag);
+    try std.testing.expectEqual(@as(?usize, null), diag.arg_index);
+}
+
+test "help is resolved like any other option" {
+    const Opts = struct {
+        verbose: bool = false,
+        pub const meta = .{ .verbose = .{ .short = 'v' } };
+    };
+
+    var opts = Opts{};
+    try std.testing.expectError(errors.ParseError.Help, parseNoPositionals(Opts, &opts, &.{"-vh"}));
+    try std.testing.expect(opts.verbose);
+    try std.testing.expectError(errors.ParseError.Help, parseNoPositionals(Opts, &opts, &.{"--help"}));
+}
+
+const TestCli = CommandParser(.{
+    .name = "ctl",
+    .global = struct {
+        verbose: bool = false,
+        config: []const u8 = "default.conf",
+        pub const meta = .{ .verbose = .{ .short = 'v', .help = "Verbose" } };
+    },
+    .commands = .{
+        .build = struct {
+            jobs: u8 = 1,
+            pub const about = .{ .desc = "Build things" };
+        },
+        .service = .{
+            .options = struct {
+                name: []const u8 = "all",
+                pub const about = .{ .desc = "Manage services" };
+            },
+            .commands = .{
+                .restart = struct {
+                    // Never visible together with `service --name`, so the spelling is free.
+                    name: []const u8 = "",
+                    pub const about = .{ .desc = "Restart a service" };
+                },
+            },
+        },
+    },
+});
+
+test "CommandParser parses into a pre-filled global" {
+    var global: TestCli.Global = .{ .config = "from-file.conf" };
+    var positionals: [1][]const u8 = undefined;
+    const parsed = try TestCli.parse(&global, &.{ "-v", "build" }, &positionals, null);
+    try std.testing.expect(global.verbose);
+    try std.testing.expectEqualStrings("from-file.conf", global.config);
+    try std.testing.expectEqual(@as(u8, 1), parsed.command.build.jobs);
+}
+
+test "CommandParser branch and child options are scoped separately" {
+    var global: TestCli.Global = .{};
+    var positionals: [1][]const u8 = undefined;
+    const parsed = try TestCli.parse(&global, &.{ "service", "--name", "cam", "restart", "--name", "db" }, &positionals, null);
+    try std.testing.expectEqualStrings("cam", parsed.command.service.options.name);
+    try std.testing.expectEqualStrings("db", parsed.command.service.command.restart.name);
+}
+
+test "CommandParser help follows the command path" {
+    var global: TestCli.Global = .{};
+    var positionals: [1][]const u8 = undefined;
+    var diag: Diagnostics = .{};
+    var buf: [1024]u8 = undefined;
+
+    try std.testing.expectError(error.Help, TestCli.parse(&global, &.{ "service", "restart", "-h" }, &positionals, &diag));
+    try std.testing.expectEqual(@as(usize, 2), diag.commandPath().len);
+
+    var writer = std.Io.Writer.fixed(&buf);
+    try TestCli.printUsage(diag.commandPath(), &writer);
+    const restart = writer.buffered();
+    try std.testing.expect(std.mem.startsWith(u8, restart, "Usage: ctl service restart [options]\n\nRestart a service\n"));
+    try std.testing.expect(std.mem.indexOf(u8, restart, "Options:\n      --name <str>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, restart, "Global options:\n  -v, --verbose") != null);
+    try std.testing.expect(std.mem.indexOf(u8, restart, "-h, --help") != null);
+
+    writer = std.Io.Writer.fixed(&buf);
+    try TestCli.printUsage(&.{}, &writer);
+    try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "Commands:\n  build    Build things\n  service  Manage services\n") != null);
+
+    writer = std.Io.Writer.fixed(&buf);
+    try TestCli.printUsage(&.{"service"}, &writer);
+    try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "Usage: ctl service <command> [options]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "  restart  Restart a service\n") != null);
+
+    try std.testing.expectError(error.UnknownCommand, TestCli.printUsage(&.{"nope"}, &writer));
+    try std.testing.expectError(error.UnknownCommand, TestCli.printUsage(&.{ "build", "x" }, &writer));
+}
+
+test "CommandParser diagnostics name the unknown command" {
+    var global: TestCli.Global = .{};
+    var positionals: [1][]const u8 = undefined;
+    var diag: Diagnostics = .{};
+    try std.testing.expectError(error.UnknownCommand, TestCli.parse(&global, &.{ "-v", "deploy" }, &positionals, &diag));
+    try std.testing.expectEqual(@as(?usize, 1), diag.arg_index);
+    try std.testing.expectEqualStrings("deploy", diag.value.?);
+    try std.testing.expectError(error.MissingCommand, TestCli.parse(&global, &.{"-v"}, &positionals, &diag));
+    try std.testing.expectEqual(@as(?usize, null), diag.arg_index);
+}
+
+test "help columns widen for long option names" {
+    const Opts = struct {
+        stream: struct { a_rather_long_nested_option: u32 = 1 } = .{},
+        short: u8 = 2,
+    };
+
+    var buf: [512]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&buf);
+    try printUsage(Opts, &writer);
+    const output = writer.buffered();
+    const long_line = "      --stream-a-rather-long-nested-option <u32>  (default: 1)\n";
+    try std.testing.expect(std.mem.indexOf(u8, output, long_line) != null);
+    const col = std.mem.indexOf(u8, long_line, "(default").?;
+    const short_line_start = std.mem.indexOf(u8, output, "      --short <u8>").?;
+    try std.testing.expectEqualStrings("(default: 2)", output[short_line_start + col ..][0..12]);
 }

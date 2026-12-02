@@ -31,12 +31,17 @@ pub fn main(init: std.process.Init) !void {
 
     var opts = Options{};
     var positionals_buf: [256][]const u8 = undefined;
-    const positionals = opt.parse(Options, &opts, args[1..], &positionals_buf) catch |e| {
+    var diag: opt.Diagnostics = .{};
+    const positionals = opt.parse(Options, &opts, args[1..], &positionals_buf, &diag) catch |e| {
         if (e == error.Help) {
-            opt.printUsage(Options, stdout);
+            try opt.printUsage(Options, stdout);
             try stdout.flush();
             return;
         }
+        // Prints e.g. "invalid value 'abc' for --port"
+        try diag.write(e, stdout);
+        try stdout.writeAll("\n");
+        try stdout.flush();
         return e;
     };
 
@@ -49,7 +54,8 @@ pub fn main(init: std.process.Init) !void {
 ## Features
 
 - **Struct-based definition** - fields become options, defaults become defaults
-- **Auto-generated help** - from field names, types, and metadata
+- **Auto-generated help** - from field names, types, and metadata, rendered at comptime
+- **Error diagnostics** - which argument failed and why, e.g. `invalid value 'abc' for --port`
 - **Zero allocations** - everything is comptime or stack-allocated
 - **Short and long options** - `-v` and `--verbose`
 - **Inline values** - `-p8080` and `--port=8080`
@@ -84,9 +90,13 @@ exe.root_module.addImport("opt", opt.module("opt"));
 
 ## API
 
-### `parse(T, *T, args, positionals_buf) ![][]const u8`
+### `parse(T, *T, args, positionals_buf, ?*Diagnostics) ![][]const u8`
 
-Parse args into struct. Returns positional arguments stored in the caller-owned `positionals_buf`.
+Parse args into the struct. The struct may be pre-filled (defaults, a config file); the command line overrides it. Returns positional arguments stored in the caller-owned `positionals_buf`.
+
+### `Diagnostics`
+
+Pass `&diag` to any parse function to learn where parsing stopped: `arg_index`, the `option` as typed, and the offending `value`. `diag.write(err, writer)` prints a one-line message such as `unknown option --prot` or `missing value for -p`. For `CommandParser`, `diag.commandPath()` lists the commands entered, so `error.Help` can show the right command's help.
 
 ### `CommandParser(spec) type`
 
@@ -108,19 +118,22 @@ const Cli = opt.CommandParser(.{
     },
 });
 
+var global: GlobalOpts = .{};
 var positionals_buf: [256][]const u8 = undefined;
-const parsed = try Cli.parse(args, &positionals_buf);
+const parsed = try Cli.parse(&global, args, &positionals_buf, &diag);
 ```
 
-The result contains `global`, `command`, `command_name`, `command_index`, and `positionals`. The `positionals` slice uses the caller-owned buffer.
+Global options are parsed into the caller's `global`, which may be pre-filled. The result contains `command`, `command_name`, `command_index`, and `positionals`. The `positionals` slice uses the caller-owned buffer.
 
-### `parseWith(T, Hooks, *T, args, positionals_buf) ![][]const u8`
+`Cli.printUsage(path, writer)` prints help for the command at `path` (`&.{}` for the top level, `&.{ "service", "restart" }` for a nested command); unknown paths are `error.UnknownCommand`.
+
+### `parseWith(T, Hooks, *T, args, positionals_buf, ?*Diagnostics) ![][]const u8`
 
 Like `parse`, with [custom scalar hooks](#custom-scalar-hooks). `CommandParser` takes the same hooks as `.hooks` in its spec.
 
-### `printUsage(T, writer) void` / `printUsageWith(T, Hooks, writer) void`
+### `printUsage(T, *std.Io.Writer) !void` / `printUsageWith(T, Hooks, *std.Io.Writer) !void`
 
-Print help text to a writer (such as `*std.Io.Writer`). Flush buffered writers after printing.
+Print help text. The text is built at comptime; printing only writes it. Flush buffered writers after printing.
 
 ### `parseValue(T, Hooks, text) !T`
 
@@ -128,7 +141,7 @@ Parse a single value with the same rules as the CLI.
 
 ### `Multi(T, capacity) type`
 
-Fixed-capacity list for repeatable options.
+Fixed-capacity list for repeatable options. It is the only list type opt.zig recognizes; overflowing it is `error.TooManyValues`.
 
 ## Metadata
 
@@ -142,9 +155,11 @@ pub const meta = .{
 };
 ```
 
-`meta` entries must correspond to real fields, and duplicate short options in the same option struct are compile errors. For `CommandParser`, duplicate option names/shorts on the same visible command path are compile errors; sibling commands may reuse option spellings because only the selected command path is visible.
+Valid keys are `short`, `help`, `parse`, `flag_value`, and `no_value`. Unknown keys, `meta` entries without a matching field, and duplicate long or short options are compile errors. `-h` and `--help` are reserved for help. `flag_value` is not allowed on flags (`bool`, `?bool`) or `Multi` lists. For `CommandParser`, options visible together (global options plus the current command's) must be unique; other commands may reuse spellings.
 
-Optional `about` decl for program info:
+Long names accept `-` and `_` interchangeably: `--dry-run` and `--dry_run` both set `dry_run`. The same holds for command names and enum values.
+
+Optional `about` decl for program info (for `CommandParser`, `about.desc` on a command's options struct describes the command in help):
 
 ```zig
 pub const about = .{
@@ -282,7 +297,7 @@ const Hooks = struct {
     }
 };
 
-_ = try opt.parseWith(Opts, Hooks, &opts, args, &positionals_buf);
+_ = try opt.parseWith(Opts, Hooks, &opts, args, &positionals_buf, null);
 ```
 
 To share one value parser between a KDL file and the CLI, write it once and call it from both hooks:
@@ -318,7 +333,10 @@ const Global = struct {
     };
 };
 
-const BuildOpts = struct { release: bool = false };
+const BuildOpts = struct {
+    release: bool = false,
+    pub const about = .{ .desc = "Build the project" };
+};
 const RestartOpts = struct { force: bool = false };
 const StatusOpts = struct {};
 const ServiceOpts = struct { name: []const u8 = "cam" };
@@ -338,18 +356,24 @@ const Cli = opt.CommandParser(.{
     },
 });
 
+var global: Global = .{};
 var positionals_buf: [256][]const u8 = undefined;
-const parsed = try Cli.parse(args, &positionals_buf);
+var diag: opt.Diagnostics = .{};
+const parsed = Cli.parse(&global, args, &positionals_buf, &diag) catch |e| {
+    if (e == error.Help) return Cli.printUsage(diag.commandPath(), stdout); // `myapp service -h`
+    try diag.write(e, stderr);
+    return e;
+};
 switch (parsed.command) {
-    .build => |build| try runBuild(parsed.global, build, parsed.positionals),
+    .build => |build| try runBuild(global, build, parsed.positionals),
     .service => |service| switch (service.command) {
-        .restart => |restart| try restartService(parsed.global, service.options, restart),
-        .status => |status| try serviceStatus(parsed.global, service.options, status),
+        .restart => |restart| try restartService(global, service.options, restart),
+        .status => |status| try serviceStatus(global, service.options, status),
     },
 }
 ```
 
-Command parsing is strict about option visibility: global options are visible while looking for commands, but a command's options are only visible after that command name. For nested commands, parent command options must appear before the nested command name.
+Command parsing is strict about option visibility: global options are visible everywhere, and a command's options are visible only after its name and before any nested command name. For nested commands, parent command options must appear before the nested command name, so a parent and its child may both declare `--name`.
 
 ```sh
 myapp --service cam service --name cam restart --force

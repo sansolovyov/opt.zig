@@ -7,12 +7,34 @@
 - Added custom scalar hooks (`isScalar`/`decodeScalar`, shaped like kdl.zig decode options) via `parseWith`, `printUsageWith`, `parseValue`, and `CommandParser` `.hooks`.
 - Enum values now also accept kebab spelling (`low-power` for `low_power`).
 - Unsupported option field types are now compile errors instead of runtime `InvalidValue`.
-- Long option names longer than 128 bytes no longer match a truncated option name.
 - Flags (`bool`, `?bool`) reject values: `--verbose=false` is now `InvalidValue` instead of silently setting `true`.
 - `--no-flag` on a `?bool` sets `false` (was `null`); `?bool` no longer shows `<?>` in help.
 - `--no-x=value` is now `InvalidValue` instead of ignoring the value.
 - Options named `no_*` are reachable: a full option name wins over `--no-*` negation, and `x` next to a negatable `no_x` is a compile error. `--no-x` for a non-negatable `x` is now `UnknownOption` (was `InvalidValue`).
 - `CommandParser.printUsage` prints command names in kebab form, as they are typed.
+
+### Breaking
+
+- `parse`, `parseWith`, and `CommandParser.parse` take a `?*Diagnostics` last argument.
+- `CommandParser.parse(&global, ...)` parses into a caller-owned (optionally pre-filled) global; `Result.global` is gone.
+- `printUsage`/`printUsageWith` take a `*std.Io.Writer` and return its errors instead of swallowing them.
+- `CommandParser.printUsage(path, writer)` replaces `printUsage(writer)` and `printCommandUsage(tag, writer)`, and works for nested commands.
+- `-h`/`--help` are reserved: an option named `help` or with `.short = 'h'` is a compile error (was silently shadowed by help).
+- Unknown `meta` keys, `.help` on nested option structs, and `.flag_value` on flags or lists are compile errors.
+- Only `Multi` is recognized as a repeatable option type; `ParseError.OutOfMemory` is gone.
+- Command names accept `_` as well as `-`, like option names and enum values.
+
+### Added
+
+- `Diagnostics`: argument index, option, and value of a parse error, plus `write` for a one-line message and `commandPath` for command-aware help.
+- Command help shows `about.desc` of command option structs and lists subcommands with descriptions.
+- Help columns widen to fit long (nested) option names.
+- Short help works inside bundles (`-vh`).
+
+### Fixed
+
+- Empty positional arguments are preserved, including after `--`.
+- A command's options no longer clash at compile time with options of its parent command, which are never visible together.
 
 ## v0.2.0 - 2026-06-25
 

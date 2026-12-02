@@ -2,100 +2,81 @@ const std = @import("std");
 
 pub const ValueMode = enum { none, required, optional_inline };
 
-/// Longest long-option name (without `--`) the scanner normalizes; option structs are
-/// validated against it at comptime.
-pub const max_name_len = 128;
+/// What an option spelling refers to, as decided by the caller's resolver.
+pub const Match = union(enum) {
+    help,
+    option: struct {
+        id: usize,
+        negated: bool = false,
+        mode: ValueMode,
+    },
+};
 
-pub const OptionKey = union(enum) {
+/// An option as typed: a long name without `--` and `=value`, or a short letter.
+pub const OptionName = union(enum) {
     long: []const u8,
     short: u8,
+
+    pub fn format(self: OptionName, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        switch (self) {
+            .long => |name| try w.print("--{s}", .{name}),
+            .short => |c| try w.print("-{c}", .{c}),
+        }
+    }
 };
 
-pub const OptionToken = struct {
-    index: usize,
-    key: OptionKey,
-    negated: bool = false,
-    value: ?[]const u8 = null,
-};
-
-pub const ArgToken = union(enum) {
+pub const Token = union(enum) {
     help,
     end_options,
     positional: struct {
         index: usize,
         value: []const u8,
     },
-    option: OptionToken,
+    option: struct {
+        index: usize,
+        name: OptionName,
+        id: usize,
+        negated: bool,
+        value: ?[]const u8,
+    },
+    unknown: struct {
+        index: usize,
+        name: OptionName,
+    },
 };
 
-/// Owns argv tokenization: dash syntax, short bundles, --, help, and value consumption.
-/// Callers supply value-mode and negation lookup so the scanner can stay syntax-focused
-/// while parsers decide what each emitted token means.
+/// Owns argv syntax: dashes, `=value`, short bundles, `--`, and value consumption.
+/// A resolver decides what each spelling means:
+///
+///   resolveLong(text: []const u8) ?Match   // name as typed, without `--`
+///   resolveShort(c: u8) ?Match
 pub const ArgScanner = struct {
     args: []const []const u8,
     i: usize = 0,
     short_i: usize = 0,
     stop_options: bool = false,
-    name_buf: [max_name_len]u8 = undefined,
 
-    pub fn init(args: []const []const u8, start_index: usize) ArgScanner {
-        return .{ .args = args, .i = start_index };
+    pub fn init(args: []const []const u8) ArgScanner {
+        return .{ .args = args };
     }
 
-    fn takeRequiredValue(self: *ArgScanner) ?[]const u8 {
-        if (self.i + 1 >= self.args.len) return null;
-        self.i += 1;
+    /// Consume the next argument as a value, whatever it looks like.
+    fn takeValue(self: *ArgScanner) ?[]const u8 {
+        if (self.i >= self.args.len) return null;
+        defer self.i += 1;
         return self.args[self.i];
     }
 
-    pub fn next(self: *ArgScanner, resolver: anytype) ?ArgToken {
+    pub fn next(self: *ArgScanner, resolver: anytype) ?Token {
         while (self.i < self.args.len) {
             const arg = self.args[self.i];
+            const index = self.i;
 
-            if (self.short_i != 0) {
-                const current_index = self.i;
-                const short = arg[self.short_i];
-                const mode = resolver.shortValueMode(short);
-
-                switch (mode orelse .none) {
-                    .none => {
-                        self.short_i += 1;
-                        if (self.short_i >= arg.len) {
-                            self.short_i = 0;
-                            self.i += 1;
-                        }
-                        return .{ .option = .{ .index = current_index, .key = .{ .short = short } } };
-                    },
-                    .required, .optional_inline => |value_mode| {
-                        var value: ?[]const u8 = null;
-                        if (self.short_i + 1 < arg.len) {
-                            value = arg[self.short_i + 1 ..];
-                        } else if (value_mode == .required) {
-                            value = self.takeRequiredValue();
-                        }
-
-                        self.short_i = 0;
-                        self.i += 1;
-                        return .{ .option = .{ .index = current_index, .key = .{ .short = short }, .value = value } };
-                    },
-                }
-            }
-
-            if (arg.len == 0) {
-                self.i += 1;
-                continue;
-            }
-
-            const current_index = self.i;
+            if (self.short_i != 0) return self.nextShort(resolver);
 
             if (self.stop_options) {
                 self.i += 1;
-                return .{ .positional = .{ .index = current_index, .value = arg } };
-            }
-
-            if (std.mem.eql(u8, arg, "-h") or std.mem.eql(u8, arg, "--help")) {
-                self.i += 1;
-                return .help;
+                return .{ .positional = .{ .index = index, .value = arg } };
             }
 
             if (std.mem.eql(u8, arg, "--")) {
@@ -105,46 +86,72 @@ pub const ArgScanner = struct {
             }
 
             if (arg.len > 2 and arg[0] == '-' and arg[1] == '-') {
-                var name: []const u8 = arg[2..];
-                var value: ?[]const u8 = null;
-
-                if (std.mem.indexOfScalar(u8, name, '=')) |eq| {
-                    value = name[eq + 1 ..];
-                    name = name[0..eq];
-                }
-
-                const norm_name = normalizeName(name, &self.name_buf);
-                // The full name wins; `no_` is a negation only when no option has the full name.
-                const mode = resolver.longValueMode(norm_name);
-                if (mode == null and std.mem.startsWith(u8, norm_name, "no_") and resolver.longNegatable(norm_name[3..])) {
-                    self.i += 1;
-                    return .{ .option = .{ .index = current_index, .key = .{ .long = norm_name[3..] }, .negated = true, .value = value } };
-                }
-
-                if (value == null and mode == .required) {
-                    value = self.takeRequiredValue();
-                }
-
+                const body = arg[2..];
+                const eq = std.mem.indexOfScalar(u8, body, '=');
+                const typed = if (eq) |e| body[0..e] else body;
+                var value: ?[]const u8 = if (eq) |e| body[e + 1 ..] else null;
                 self.i += 1;
-                return .{ .option = .{ .index = current_index, .key = .{ .long = norm_name }, .value = value } };
+
+                const match = resolver.resolveLong(typed) orelse
+                    return .{ .unknown = .{ .index = index, .name = .{ .long = typed } } };
+                switch (match) {
+                    .help => return .help,
+                    .option => |o| {
+                        if (value == null and o.mode == .required) value = self.takeValue();
+                        return .{ .option = .{ .index = index, .name = .{ .long = typed }, .id = o.id, .negated = o.negated, .value = value } };
+                    },
+                }
             }
 
-            if (arg.len >= 2 and arg[0] == '-' and arg[1] != '-') {
+            if (arg.len >= 2 and arg[0] == '-') {
                 self.short_i = 1;
                 continue;
             }
 
             self.i += 1;
-            return .{ .positional = .{ .index = current_index, .value = arg } };
+            return .{ .positional = .{ .index = index, .value = arg } };
         }
 
         return null;
     }
-};
 
-fn normalizeName(name: []const u8, buf: []u8) []const u8 {
-    // Longer than any valid option: return as-is so it cannot match a truncated name.
-    if (name.len > buf.len) return name;
-    for (name, 0..) |c, j| buf[j] = if (c == '-') '_' else c;
-    return buf[0..name.len];
-}
+    /// One letter of a short bundle such as `-vdn`. A value-taking letter consumes the
+    /// rest of the bundle (`-nfoo`) or, when required, the next argument.
+    fn nextShort(self: *ArgScanner, resolver: anytype) Token {
+        const arg = self.args[self.i];
+        const index = self.i;
+        const c = arg[self.short_i];
+        const rest = arg[self.short_i + 1 ..];
+
+        const match = resolver.resolveShort(c) orelse {
+            self.endBundle();
+            return .{ .unknown = .{ .index = index, .name = .{ .short = c } } };
+        };
+        const o = switch (match) {
+            .help => {
+                self.endBundle();
+                return .help;
+            },
+            .option => |o| o,
+        };
+
+        var value: ?[]const u8 = null;
+        if (o.mode == .none) {
+            self.short_i += 1;
+            if (rest.len == 0) self.endBundle();
+        } else {
+            self.endBundle();
+            if (rest.len > 0) {
+                value = rest;
+            } else if (o.mode == .required) {
+                value = self.takeValue();
+            }
+        }
+        return .{ .option = .{ .index = index, .name = .{ .short = c }, .id = o.id, .negated = false, .value = value } };
+    }
+
+    fn endBundle(self: *ArgScanner) void {
+        self.short_i = 0;
+        self.i += 1;
+    }
+};

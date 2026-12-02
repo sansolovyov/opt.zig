@@ -2,11 +2,13 @@ const std = @import("std");
 const scanner = @import("scanner.zig");
 const errors = @import("errors.zig");
 
-/// Option-struct reflection, metadata lookup, value parsing, and field binding.
+const ParseError = errors.ParseError;
+
+/// Option structs compiled into a table of `Spec`s, and binding of argv text to fields.
 ///
-/// An option struct is flattened into leaves at comptime. Nested struct fields are
-/// sections: their fields become options prefixed with the section name, so
-/// `stream.thermal.bitrate` is the leaf `stream_thermal_bitrate` (`--stream-thermal-bitrate`).
+/// An option struct is flattened at comptime. Nested struct fields are sections: their
+/// fields become options prefixed with the section name, so `stream.thermal.bitrate` is
+/// the spec `stream_thermal_bitrate` (`--stream-thermal-bitrate`).
 ///
 /// `Hooks` mirrors kdl.zig decode options for custom scalar types:
 ///   pub fn isScalar(comptime T: type) bool
@@ -14,40 +16,156 @@ const errors = @import("errors.zig");
 /// Both are optional.
 pub const NoHooks = struct {};
 
-pub const Leaf = struct {
-    /// Flattened option name in field form (underscores), e.g. "stream_thermal_bitrate".
+/// Keys an option's `meta` entry may declare.
+const meta_keys = [_][]const u8{ "short", "help", "parse", "flag_value", "no_value" };
+
+/// How an option binds argv text to its field.
+pub const Kind = enum {
+    /// `bool` or `?bool`: `--x` sets true, `--no-x` sets false, never takes a value.
+    flag,
+    /// A scalar or optional scalar parsed by `parseValue`.
+    value,
+    /// `Multi(T, n)`: each occurrence appends one parsed value.
+    list,
+    /// A field with `meta.parse`.
+    custom,
+};
+
+/// Everything known about one option. Resolution, binding, help, and validation all read
+/// this; nothing else inspects option field types or `meta`.
+pub const Spec = struct {
+    /// Flattened name in field form, e.g. "stream_thermal_bitrate".
     name: []const u8,
-    /// Section field names from the root struct down to `Owner`.
+    short: ?u8,
+    help: ?[]const u8,
+    kind: Kind,
+    mode: scanner.ValueMode,
+    negatable: bool,
+    /// Type parsed from one argv value: the scalar, the list item, or the field type for `.custom`.
+    Value: type,
+    /// Section field names from the option struct down to `Owner`.
     parents: []const []const u8,
     /// Struct type that declares the field (and its `meta`).
     Owner: type,
     field: []const u8,
+    /// Index of the option struct within a `View`.
+    scope: usize = 0,
+
+    pub fn Field(comptime self: Spec) type {
+        return @FieldType(self.Owner, self.field);
+    }
+
+    /// `--stream-thermal-bitrate`
+    pub fn displayName(comptime self: Spec) []const u8 {
+        return "--" ++ kebab(self.name);
+    }
 };
 
-pub fn leaves(comptime T: type, comptime Hooks: type) []const Leaf {
+pub fn specs(comptime T: type, comptime Hooks: type) []const Spec {
     comptime {
         @setEvalBranchQuota(100_000);
-        return collectLeaves(T, Hooks, "", &.{});
+        if (@typeInfo(T) != .@"struct") @compileError("options must be a struct: " ++ @typeName(T));
+        if (@hasDecl(Hooks, "isScalar") and !@hasDecl(Hooks, "decodeScalar")) {
+            @compileError("hooks declare isScalar but not decodeScalar: " ++ @typeName(Hooks));
+        }
+        return collect(T, Hooks, "", &.{});
     }
 }
 
-fn collectLeaves(comptime T: type, comptime Hooks: type, comptime prefix: []const u8, comptime parents: []const []const u8) []const Leaf {
+fn collect(comptime T: type, comptime Hooks: type, comptime prefix: []const u8, comptime parents: []const []const u8) []const Spec {
     comptime {
-        var out: []const Leaf = &.{};
+        validateMetaEntries(T);
+        var out: []const Spec = &.{};
         const info = @typeInfo(T).@"struct";
         for (info.field_names, info.field_types) |field_name, F| {
-            if (!hasMeta(T, field_name, "parse") and isSectionType(F, Hooks)) {
-                out = out ++ collectLeaves(F, Hooks, prefix ++ field_name ++ "_", parents ++ .{@as([]const u8, field_name)});
+            if (!hasMeta(T, field_name, "parse") and isSection(F, Hooks)) {
+                for (meta_keys) |key| {
+                    if (hasMeta(T, field_name, key)) {
+                        @compileError("meta ." ++ key ++ " is not allowed on nested option struct " ++ @typeName(T) ++ "." ++ field_name);
+                    }
+                }
+                out = out ++ collect(F, Hooks, prefix ++ field_name ++ "_", parents ++ .{@as([]const u8, field_name)});
             } else {
-                out = out ++ .{Leaf{ .name = prefix ++ field_name, .parents = parents, .Owner = T, .field = field_name }};
+                if (@typeInfo(F) == .optional and isSection(@typeInfo(F).optional.child, Hooks)) {
+                    @compileError("optional nested option structs are not supported: " ++ @typeName(T) ++ "." ++ field_name);
+                }
+                out = out ++ .{makeSpec(T, Hooks, prefix ++ field_name, parents, field_name)};
             }
         }
         return out;
     }
 }
 
-fn isSectionType(comptime F: type, comptime Hooks: type) bool {
-    return @typeInfo(F) == .@"struct" and listElemType(F) == null and !isCustomScalar(F, Hooks);
+fn validateMetaEntries(comptime T: type) void {
+    if (!@hasDecl(T, "meta")) return;
+    for (@typeInfo(@TypeOf(T.meta)).@"struct".field_names) |field_name| {
+        if (!@hasField(T, field_name)) {
+            @compileError("meta entry has no matching option field: " ++ @typeName(T) ++ "." ++ field_name);
+        }
+        for (@typeInfo(@TypeOf(@field(T.meta, field_name))).@"struct".field_names) |key| {
+            for (meta_keys) |known| {
+                if (std.mem.eql(u8, key, known)) break;
+            } else @compileError("unknown meta key ." ++ key ++ " on " ++ @typeName(T) ++ "." ++ field_name ++
+                "; expected short, help, parse, flag_value, or no_value");
+        }
+    }
+}
+
+fn makeSpec(comptime Owner: type, comptime Hooks: type, comptime name: []const u8, comptime parents: []const []const u8, comptime field: []const u8) Spec {
+    const F = @FieldType(Owner, field);
+    const display = "--" ++ kebab(name);
+    const kind: Kind = if (hasMeta(Owner, field, "parse"))
+        .custom
+    else if (F == bool or F == ?bool)
+        .flag
+    else if (isMulti(F))
+        .list
+    else
+        .value;
+
+    const Value = switch (kind) {
+        .flag => bool,
+        .custom => F,
+        .list => F.Item,
+        .value => if (@typeInfo(F) == .optional) @typeInfo(F).optional.child else F,
+    };
+    if ((kind == .value or kind == .list) and !isScalar(Value, Hooks)) {
+        @compileError("unsupported option type " ++ @typeName(F) ++ " for " ++ display ++
+            "; use meta .parse or declare it in hooks isScalar/decodeScalar");
+    }
+
+    const has_flag_value = hasMeta(Owner, field, "flag_value");
+    if (has_flag_value and (kind == .flag or kind == .list)) {
+        @compileError("meta .flag_value is not allowed on " ++ display ++ ": it never takes a single value");
+    }
+
+    const short: ?u8 = if (hasMeta(Owner, field, "short")) metaValue(Owner, field, "short") else null;
+    if (spellingMatches("help", name)) @compileError("--help is reserved for help: " ++ @typeName(Owner) ++ "." ++ field);
+    if (short != null and short.? == 'h') @compileError("-h is reserved for help: " ++ display);
+
+    return .{
+        .name = name,
+        .short = short,
+        .help = if (hasMeta(Owner, field, "help")) metaValue(Owner, field, "help") else null,
+        .kind = kind,
+        .mode = if (kind == .flag) .none else if (has_flag_value) .optional_inline else .required,
+        .negatable = hasMeta(Owner, field, "no_value") or kind == .flag or @typeInfo(F) == .optional,
+        .Value = Value,
+        .parents = parents,
+        .Owner = Owner,
+        .field = field,
+    };
+}
+
+fn isSection(comptime F: type, comptime Hooks: type) bool {
+    return @typeInfo(F) == .@"struct" and !isMulti(F) and !isCustomScalar(F, Hooks);
+}
+
+fn isScalar(comptime T: type, comptime Hooks: type) bool {
+    return isCustomScalar(T, Hooks) or T == []const u8 or switch (@typeInfo(T)) {
+        .int, .float, .@"enum" => true,
+        else => false,
+    };
 }
 
 pub fn isCustomScalar(comptime T: type, comptime Hooks: type) bool {
@@ -55,9 +173,134 @@ pub fn isCustomScalar(comptime T: type, comptime Hooks: type) bool {
     return false;
 }
 
-fn PathType(comptime T: type, comptime path: []const []const u8) type {
-    if (path.len == 0) return T;
-    return PathType(@FieldType(T, path[0]), path[1..]);
+fn hasMeta(comptime Owner: type, comptime field: []const u8, comptime key: []const u8) bool {
+    if (!@hasDecl(Owner, "meta")) return false;
+    if (!@hasField(@TypeOf(Owner.meta), field)) return false;
+    return @hasField(@TypeOf(@field(Owner.meta, field)), key);
+}
+
+fn metaValue(comptime Owner: type, comptime field: []const u8, comptime key: []const u8) @TypeOf(@field(@field(Owner.meta, field), key)) {
+    return @field(@field(Owner.meta, field), key);
+}
+
+/// `-` and `_` are interchangeable, so `dry-run` and `dry_run` both match `dry_run`.
+pub fn spellingMatches(comptime ident: []const u8, text: []const u8) bool {
+    if (ident.len != text.len) return false;
+    for (ident, text) |a, b| {
+        if (a != b and !(isSeparator(a) and isSeparator(b))) return false;
+    }
+    return true;
+}
+
+fn isSeparator(c: u8) bool {
+    return c == '-' or c == '_';
+}
+
+pub fn kebab(comptime name: []const u8) []const u8 {
+    comptime {
+        var buf: [name.len]u8 = undefined;
+        for (name, 0..) |c, i| buf[i] = if (c == '_') '-' else c;
+        const final = buf;
+        return &final;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Views: the option structs visible at one point of a parse
+
+/// Tuple of pointers to the option structs of a view.
+pub fn Ptrs(comptime scopes: []const type) type {
+    comptime {
+        var types: [scopes.len]type = undefined;
+        for (scopes, 0..) |S, i| types[i] = *S;
+        return @Tuple(&types);
+    }
+}
+
+/// The options visible together: resolves spellings to spec ids and binds values by id.
+/// Building the view validates that every spelling in it is unambiguous.
+pub fn View(comptime Hooks: type, comptime scopes: []const type) type {
+    return struct {
+        pub const all: []const Spec = collectView();
+
+        fn collectView() []const Spec {
+            comptime {
+                @setEvalBranchQuota(1_000_000);
+                var out: []const Spec = &.{};
+                for (scopes, 0..) |S, scope| {
+                    for (specs(S, Hooks)) |spec| {
+                        var s = spec;
+                        s.scope = scope;
+                        out = out ++ .{s};
+                    }
+                }
+                for (out, 0..) |a, i| {
+                    for (out[i + 1 ..]) |b| validatePair(a, b);
+                }
+                return out;
+            }
+        }
+
+        pub fn resolveLong(_: @This(), text: []const u8) ?scanner.Match {
+            if (spellingMatches("help", text)) return .help;
+            inline for (all, 0..) |s, id| {
+                if (spellingMatches(s.name, text)) return .{ .option = .{ .id = id, .mode = s.mode } };
+            }
+            // A full name always wins; `no-x` is a negation only when nothing is named `no_x`.
+            if (text.len > 3 and text[0] == 'n' and text[1] == 'o' and isSeparator(text[2])) {
+                inline for (all, 0..) |s, id| {
+                    if (comptime s.negatable) {
+                        if (spellingMatches(s.name, text[3..])) return .{ .option = .{ .id = id, .negated = true, .mode = .none } };
+                    }
+                }
+            }
+            return null;
+        }
+
+        pub fn resolveShort(_: @This(), c: u8) ?scanner.Match {
+            if (c == 'h') return .help;
+            inline for (all, 0..) |s, id| {
+                if (comptime s.short) |short| {
+                    if (short == c) return .{ .option = .{ .id = id, .mode = s.mode } };
+                }
+            }
+            return null;
+        }
+
+        pub fn bind(ptrs: Ptrs(scopes), id: usize, negated: bool, value: ?[]const u8) ParseError!void {
+            if (comptime all.len == 0) unreachable;
+            switch (id) {
+                inline 0...all.len - 1 => |i| {
+                    const s = all[i];
+                    const ptr = fieldPtr(s, ptrs[s.scope]);
+                    return if (negated) bindNegated(s, ptr, value) else bindValue(Hooks, s, ptr, value);
+                },
+                else => unreachable,
+            }
+        }
+    };
+}
+
+fn validatePair(comptime a: Spec, comptime b: Spec) void {
+    if (spellingMatches(a.name, b.name)) {
+        @compileError("duplicate option " ++ a.displayName() ++ " in " ++ @typeName(a.Owner) ++ " and " ++ @typeName(b.Owner));
+    }
+    if (a.short != null and b.short != null and a.short.? == b.short.?) {
+        @compileError("duplicate short option -" ++ [_]u8{a.short.?} ++ " on " ++ a.displayName() ++ " and " ++ b.displayName());
+    }
+    if (negates(a, b) or negates(b, a)) {
+        @compileError("ambiguous options " ++ a.displayName() ++ " and " ++ b.displayName() ++ ": one spells the negation of the other");
+    }
+}
+
+/// `--no-<b>` would be ambiguous: `a` is spelled `no_<b>` and `b` can be negated.
+fn negates(comptime a: Spec, comptime b: Spec) bool {
+    return b.negatable and spellingMatches("no_" ++ b.name, a.name);
+}
+
+fn fieldPtr(comptime s: Spec, root: anytype) *s.Field() {
+    const Root = @typeInfo(@TypeOf(root)).pointer.child;
+    return &@field(pathPtr(Root, root, s.parents).*, s.field);
 }
 
 fn pathPtr(comptime T: type, ptr: *T, comptime path: []const []const u8) *PathType(T, path) {
@@ -65,29 +308,59 @@ fn pathPtr(comptime T: type, ptr: *T, comptime path: []const []const u8) *PathTy
     return pathPtr(@FieldType(T, path[0]), &@field(ptr.*, path[0]), path[1..]);
 }
 
-pub fn LeafType(comptime leaf: Leaf) type {
-    return @FieldType(leaf.Owner, leaf.field);
+fn bindNegated(comptime s: Spec, ptr: *s.Field(), value: ?[]const u8) ParseError!void {
+    // `--no-x=value` is meaningless.
+    if (value != null) return ParseError.InvalidValue;
+    if (comptime hasMeta(s.Owner, s.field, "no_value")) {
+        ptr.* = metaValue(s.Owner, s.field, "no_value");
+    } else if (comptime s.kind == .flag) {
+        // `?bool` is a tri-state: unset, `--x`, `--no-x`.
+        ptr.* = false;
+    } else if (comptime @typeInfo(s.Field()) == .optional) {
+        ptr.* = null;
+    } else unreachable; // the view never resolves `--no-x` for a non-negatable option
 }
 
-pub fn hasMeta(comptime Owner: type, comptime field: []const u8, comptime key: []const u8) bool {
-    if (!@hasDecl(Owner, "meta")) return false;
-    if (!@hasField(@TypeOf(Owner.meta), field)) return false;
-    return @hasField(@TypeOf(@field(Owner.meta, field)), key);
+fn bindValue(comptime Hooks: type, comptime s: Spec, ptr: *s.Field(), value: ?[]const u8) ParseError!void {
+    if (comptime s.kind == .flag) {
+        // Flags never take a value: `--verbose=false` is an error, not `true`.
+        if (value != null) return ParseError.InvalidValue;
+        ptr.* = true;
+        return;
+    }
+
+    const text = value orelse {
+        if (comptime hasMeta(s.Owner, s.field, "flag_value")) {
+            ptr.* = metaValue(s.Owner, s.field, "flag_value");
+            return;
+        }
+        return ParseError.MissingValue;
+    };
+
+    switch (comptime s.kind) {
+        .flag => unreachable,
+        .value => ptr.* = try parseValue(s.Value, Hooks, text),
+        .list => ptr.append(try parseValue(s.Value, Hooks, text)) catch return ParseError.TooManyValues,
+        .custom => {
+            const result = metaValue(s.Owner, s.field, "parse")(text);
+            ptr.* = switch (@typeInfo(@TypeOf(result))) {
+                .error_union => result catch return ParseError.InvalidValue,
+                .optional => result orelse return ParseError.InvalidValue,
+                else => result,
+            };
+        },
+    }
 }
 
-pub fn metaValue(comptime Owner: type, comptime field: []const u8, comptime key: []const u8) @TypeOf(@field(@field(Owner.meta, field), key)) {
-    return @field(@field(Owner.meta, field), key);
+/// Default of an option as seen from its option struct: a parent's default wins over the
+/// nested struct's own field default.
+pub fn defaultOf(comptime Root: type, comptime s: Spec) ?s.Field() {
+    return pathDefault(Root, s.parents ++ .{s.field});
 }
 
-pub fn leafShort(comptime leaf: Leaf) ?u8 {
-    if (!hasMeta(leaf.Owner, leaf.field, "short")) return null;
-    return metaValue(leaf.Owner, leaf.field, "short");
-}
-
-/// Default value of a leaf as seen from the root struct: a parent's default wins over
-/// the nested struct's own field default.
-pub fn leafDefault(comptime Root: type, comptime leaf: Leaf) ?LeafType(leaf) {
-    return pathDefault(Root, leaf.parents ++ .{leaf.field});
+fn PathType(comptime T: type, comptime path: []const []const u8) type {
+    if (path.len == 0) return T;
+    return PathType(@FieldType(T, path[0]), path[1..]);
 }
 
 fn pathDefault(comptime T: type, comptime path: []const []const u8) ?PathType(T, path) {
@@ -108,192 +381,29 @@ fn pathValue(comptime T: type, comptime value: T, comptime path: []const []const
     return pathValue(@FieldType(T, path[0]), @field(value, path[0]), path[1..]);
 }
 
-/// `bool` and `?bool` are flags: they never take a value.
-pub fn isFlagType(comptime F: type) bool {
-    return F == bool or F == ?bool;
-}
-
-/// Whether `--no-<name>` applies to the leaf.
-fn isNegatable(comptime leaf: Leaf) bool {
-    const F = LeafType(leaf);
-    return hasMeta(leaf.Owner, leaf.field, "no_value") or F == bool or @typeInfo(F) == .optional;
-}
-
-fn leafValueMode(comptime leaf: Leaf) scanner.ValueMode {
-    if (isFlagType(LeafType(leaf))) return .none;
-    if (hasMeta(leaf.Owner, leaf.field, "flag_value")) return .optional_inline;
-    return .required;
-}
-
-pub fn longValueMode(comptime T: type, comptime Hooks: type, name: []const u8) ?scanner.ValueMode {
-    inline for (comptime leaves(T, Hooks)) |leaf| {
-        if (std.mem.eql(u8, leaf.name, name)) return comptime leafValueMode(leaf);
-    }
-    return null;
-}
-
-pub fn longNegatable(comptime T: type, comptime Hooks: type, name: []const u8) bool {
-    inline for (comptime leaves(T, Hooks)) |leaf| {
-        if (comptime !isNegatable(leaf)) continue;
-        if (std.mem.eql(u8, leaf.name, name)) return true;
-    }
-    return false;
-}
-
-pub fn shortValueMode(comptime T: type, comptime Hooks: type, short: u8) ?scanner.ValueMode {
-    inline for (comptime leaves(T, Hooks)) |leaf| {
-        if (comptime leafShort(leaf)) |s| {
-            if (s == short) return comptime leafValueMode(leaf);
-        }
-    }
-    return null;
-}
-
-pub fn combineValueMode(a: ?scanner.ValueMode, b: ?scanner.ValueMode) ?scanner.ValueMode {
-    if (a == .required or b == .required) return .required;
-    if (a == .optional_inline or b == .optional_inline) return .optional_inline;
-    if (a != null or b != null) return .none;
-    return null;
-}
-
-pub fn OptionStructResolver(comptime T: type, comptime Hooks: type) type {
-    return struct {
-        pub fn longValueMode(_: @This(), name: []const u8) ?scanner.ValueMode {
-            return longValueModeFor(T, Hooks, name);
-        }
-
-        pub fn longNegatable(_: @This(), name: []const u8) bool {
-            return longNegatableFor(T, Hooks, name);
-        }
-
-        pub fn shortValueMode(_: @This(), short: u8) ?scanner.ValueMode {
-            return shortValueModeFor(T, Hooks, short);
-        }
-    };
-}
-
-// Aliases so the resolver methods above can forward without shadowing their own names.
-const longValueModeFor = longValueMode;
-const longNegatableFor = longNegatable;
-const shortValueModeFor = shortValueMode;
-
-pub fn setLong(comptime T: type, comptime Hooks: type, opts: *T, name: []const u8, value: ?[]const u8) errors.ParseError!bool {
-    inline for (comptime leaves(T, Hooks)) |leaf| {
-        if (std.mem.eql(u8, leaf.name, name)) {
-            try setValue(leaf.Owner, Hooks, pathPtr(T, opts, leaf.parents), leaf.field, value);
-            return true;
-        }
-    }
-    return false;
-}
-
-pub fn setNegated(comptime T: type, comptime Hooks: type, opts: *T, name: []const u8, value: ?[]const u8) errors.ParseError!bool {
-    inline for (comptime leaves(T, Hooks)) |leaf| {
-        if (comptime !isNegatable(leaf)) continue;
-        if (std.mem.eql(u8, leaf.name, name)) {
-            // `--no-x=value` is meaningless.
-            if (value != null) return errors.ParseError.InvalidValue;
-            setNegatedValue(leaf.Owner, pathPtr(T, opts, leaf.parents), leaf.field);
-            return true;
-        }
-    }
-    return false;
-}
-
-pub fn setShort(comptime T: type, comptime Hooks: type, opts: *T, short: u8, value: ?[]const u8) errors.ParseError!bool {
-    inline for (comptime leaves(T, Hooks)) |leaf| {
-        if (comptime leafShort(leaf)) |s| {
-            if (s == short) {
-                try setValue(leaf.Owner, Hooks, pathPtr(T, opts, leaf.parents), leaf.field, value);
-                return true;
-            }
-        }
-    }
-    return false;
-}
-
-fn setNegatedValue(comptime T: type, opts: *T, comptime field_name: []const u8) void {
-    const F = @FieldType(T, field_name);
-
-    if (comptime hasMeta(T, field_name, "no_value")) {
-        @field(opts, field_name) = metaValue(T, field_name, "no_value");
-    } else if (comptime isFlagType(F)) {
-        // Flags: --no-foo sets to false (`?bool` is a tri-state: unset/true/false)
-        @field(opts, field_name) = false;
-    } else {
-        // Other optionals: --no-foo sets to null
-        @field(opts, field_name) = null;
-    }
-}
-
-fn setValue(comptime T: type, comptime Hooks: type, opts: *T, comptime field_name: []const u8, value: ?[]const u8) errors.ParseError!void {
-    const F = @FieldType(T, field_name);
-
-    // Flags never take a value: `--verbose=false` is an error, not `true`.
-    if (comptime isFlagType(F)) {
-        if (value != null) return errors.ParseError.InvalidValue;
-        @field(opts, field_name) = true;
-        return;
-    }
-
-    // No value provided - check for flag_value in meta
-    const text = value orelse {
-        if (comptime hasMeta(T, field_name, "flag_value")) {
-            @field(opts, field_name) = metaValue(T, field_name, "flag_value");
-            return;
-        }
-        return errors.ParseError.MissingValue;
-    };
-
-    // Field-specific parser in meta wins over hooks and built-ins.
-    if (comptime hasMeta(T, field_name, "parse")) {
-        const result = metaValue(T, field_name, "parse")(text);
-        if (@typeInfo(@TypeOf(result)) == .error_union) {
-            @field(opts, field_name) = result catch return errors.ParseError.InvalidValue;
-        } else if (@typeInfo(@TypeOf(result)) == .optional) {
-            @field(opts, field_name) = result orelse return errors.ParseError.InvalidValue;
-        } else {
-            @field(opts, field_name) = result;
-        }
-        return;
-    }
-
-    // Repeatable options: append when the field is a list-like type.
-    if (comptime listElemType(F)) |Elem| {
-        const parsed = try parseValue(Elem, Hooks, text);
-        var list_ptr = &@field(opts, field_name);
-        list_ptr.append(parsed) catch |e| {
-            const name = @errorName(e);
-            if (std.mem.eql(u8, name, "OutOfMemory")) return errors.ParseError.OutOfMemory;
-            if (std.mem.eql(u8, name, "Overflow")) return errors.ParseError.TooManyValues;
-            return errors.ParseError.InvalidValue;
-        };
-        return;
-    }
-
-    @field(opts, field_name) = try parseValue(F, Hooks, text);
-}
+// ---------------------------------------------------------------------------
+// Values
 
 /// Parse one option value. `Hooks.decodeScalar` is consulted first for every value type,
 /// like kdl.zig; returning null falls back to built-in parsing unless the type is a
 /// custom scalar.
-pub fn parseValue(comptime T: type, comptime Hooks: type, text: []const u8) errors.ParseError!T {
+pub fn parseValue(comptime T: type, comptime Hooks: type, text: []const u8) ParseError!T {
     if (@typeInfo(T) == .optional) return try parseValue(@typeInfo(T).optional.child, Hooks, text);
 
     if (comptime @hasDecl(Hooks, "decodeScalar")) {
         const result = Hooks.decodeScalar(T, text);
-        const decoded: ?T = if (@typeInfo(@TypeOf(result)) == .error_union) result catch return errors.ParseError.InvalidValue else result;
+        const decoded: ?T = if (@typeInfo(@TypeOf(result)) == .error_union) result catch return ParseError.InvalidValue else result;
         if (decoded) |v| return v;
-        if (comptime isCustomScalar(T, Hooks)) return errors.ParseError.InvalidValue;
+        if (comptime isCustomScalar(T, Hooks)) return ParseError.InvalidValue;
     }
 
     if (T == []const u8) return text;
 
     switch (@typeInfo(T)) {
-        .int => return std.fmt.parseInt(T, text, 0) catch return errors.ParseError.InvalidValue,
-        .float => return std.fmt.parseFloat(T, text) catch return errors.ParseError.InvalidValue,
-        .@"enum" => return parseEnum(T, text) orelse return errors.ParseError.InvalidValue,
-        else => return errors.ParseError.InvalidValue,
+        .int => return std.fmt.parseInt(T, text, 0) catch return ParseError.InvalidValue,
+        .float => return std.fmt.parseFloat(T, text) catch return ParseError.InvalidValue,
+        .@"enum" => return parseEnum(T, text) orelse return ParseError.InvalidValue,
+        else => return ParseError.InvalidValue,
     }
 }
 
@@ -302,17 +412,9 @@ pub fn parseValue(comptime T: type, comptime Hooks: type, text: []const u8) erro
 fn parseEnum(comptime T: type, text: []const u8) ?T {
     if (std.meta.stringToEnum(T, text)) |exact| return exact;
     inline for (@typeInfo(T).@"enum".field_names) |tag| {
-        if (kebabMatches(tag, text)) return @field(T, tag);
+        if (spellingMatches(tag, text)) return @field(T, tag);
     }
     return null;
-}
-
-fn kebabMatches(comptime name: []const u8, text: []const u8) bool {
-    if (name.len != text.len) return false;
-    for (name, text) |n, t| {
-        if (n != t and !(n == '_' and t == '-')) return false;
-    }
-    return true;
 }
 
 /// Fixed-capacity list for repeatable options (no allocator required).
@@ -321,9 +423,11 @@ fn kebabMatches(comptime name: []const u8, text: []const u8) bool {
 ///       exclude: opt.Multi([]const u8, 32) = .{},
 ///       pub const meta = .{ .exclude = .{ .short = 'x' } };
 ///   };
-pub fn Multi(comptime Elem: type, comptime capacity: usize) type {
+pub fn Multi(comptime Elem: type, comptime max_len: usize) type {
     return struct {
         const Self = @This();
+        pub const Item = Elem;
+        pub const capacity = max_len;
 
         buffer: [capacity]Elem = undefined,
         len: usize = 0,
@@ -344,147 +448,9 @@ pub fn Multi(comptime Elem: type, comptime capacity: usize) type {
     };
 }
 
-pub fn listElemType(comptime ListT: type) ?type {
-    if (@typeInfo(ListT) != .@"struct") return null;
-
-    if (!@hasDecl(ListT, "append")) return null;
-    const append_info = @typeInfo(@TypeOf(ListT.append));
-    if (append_info != .@"fn") return null;
-    const params = append_info.@"fn".param_types;
-    if (params.len != 2) return null;
-
-    const fields = @typeInfo(ListT).@"struct".field_names;
-    var elem: ?type = null;
-    inline for (fields) |field_name| {
-        if (std.mem.eql(u8, field_name, "items")) {
-            const info = @typeInfo(@FieldType(ListT, field_name));
-            if (info == .pointer and info.pointer.size == .slice) elem = info.pointer.child;
-        }
-        if (std.mem.eql(u8, field_name, "buffer")) {
-            const info = @typeInfo(@FieldType(ListT, field_name));
-            if (info == .array) elem = info.array.child;
-        }
-    }
-
-    const found = elem orelse return null;
-    const item_param = params[1] orelse return null;
-    if (item_param != found) return null;
-
-    return found;
-}
-
-fn isBuiltinScalar(comptime T: type) bool {
-    return T == []const u8 or switch (@typeInfo(T)) {
-        .int, .float, .@"enum" => true,
-        else => false,
-    };
-}
-
-fn isValueType(comptime T: type, comptime Hooks: type) bool {
-    if (isCustomScalar(T, Hooks)) return true;
-    if (@typeInfo(T) == .optional) {
-        const Child = @typeInfo(T).optional.child;
-        return Child == bool or (@typeInfo(Child) != .optional and isValueType(Child, Hooks));
-    }
-    if (listElemType(T)) |Elem| return isValueType(Elem, Hooks);
-    return T == bool or isBuiltinScalar(T);
-}
-
-/// `--no-<b>` would be ambiguous: `a` is spelled `no_<b>` and `b` can be negated.
-fn negationClash(comptime a: Leaf, comptime b: Leaf) bool {
-    return isNegatable(b) and std.mem.eql(u8, a.name, "no_" ++ b.name);
-}
-
-fn validateNoNegationClash(comptime a: Leaf, comptime b: Leaf) void {
-    if (negationClash(a, b) or negationClash(b, a)) {
-        @compileError("ambiguous option names: " ++ displayName(a) ++ " and " ++ displayName(b) ++ " (negation of the other)");
-    }
-}
-
-fn displayName(comptime leaf: Leaf) []const u8 {
-    comptime {
-        var buf: [leaf.name.len]u8 = undefined;
-        for (leaf.name, 0..) |c, i| buf[i] = if (c == '_') '-' else c;
-        const final = buf;
-        return "--" ++ &final;
-    }
-}
-
-fn validateMeta(comptime T: type, comptime Hooks: type) void {
-    const info = @typeInfo(T).@"struct";
-
-    if (@hasDecl(T, "meta")) {
-        for (@typeInfo(@TypeOf(T.meta)).@"struct".field_names) |meta_field| {
-            if (!@hasField(T, meta_field)) {
-                @compileError("meta entry has no matching option field: " ++ @typeName(T) ++ "." ++ meta_field);
-            }
-        }
-    }
-
-    for (info.field_names, info.field_types) |field_name, F| {
-        if (hasMeta(T, field_name, "parse")) continue;
-        if (isSectionType(F, Hooks)) {
-            for (.{ "short", "flag_value", "no_value" }) |key| {
-                if (hasMeta(T, field_name, key)) {
-                    @compileError("meta ." ++ key ++ " is not allowed on nested option struct " ++ @typeName(T) ++ "." ++ field_name);
-                }
-            }
-            validateMeta(F, Hooks);
-        } else if (@typeInfo(F) == .optional and isSectionType(@typeInfo(F).optional.child, Hooks)) {
-            @compileError("optional nested option structs are not supported: " ++ @typeName(T) ++ "." ++ field_name);
-        }
-    }
-}
-
-pub fn validateOptionStruct(comptime T: type, comptime Hooks: type) void {
-    comptime {
-        @setEvalBranchQuota(1_000_000);
-        if (@typeInfo(T) != .@"struct") @compileError("options must be a struct: " ++ @typeName(T));
-        if (@hasDecl(Hooks, "isScalar") and !@hasDecl(Hooks, "decodeScalar")) {
-            @compileError("hooks declare isScalar but not decodeScalar: " ++ @typeName(Hooks));
-        }
-
-        validateMeta(T, Hooks);
-
-        const all = leaves(T, Hooks);
-        for (all, 0..) |leaf, idx| {
-            if (leaf.name.len > scanner.max_name_len) {
-                @compileError("option name too long: " ++ displayName(leaf));
-            }
-            if (!hasMeta(leaf.Owner, leaf.field, "parse") and !isValueType(LeafType(leaf), Hooks)) {
-                @compileError("unsupported option type " ++ @typeName(LeafType(leaf)) ++ " for " ++ displayName(leaf) ++
-                    "; use meta .parse or declare it in hooks isScalar/decodeScalar");
-            }
-            for (all[idx + 1 ..]) |other| {
-                if (std.mem.eql(u8, leaf.name, other.name)) {
-                    @compileError("duplicate long option " ++ displayName(leaf) ++ " in " ++ @typeName(T));
-                }
-                validateNoNegationClash(leaf, other);
-                if (leafShort(leaf)) |a| {
-                    if (leafShort(other)) |b| {
-                        if (a == b) @compileError("duplicate short option in " ++ @typeName(T) ++ ": " ++ displayName(leaf) ++ " and " ++ displayName(other));
-                    }
-                }
-            }
-        }
-    }
-}
-
-pub fn validateNoDuplicatesBetween(comptime A: type, comptime B: type, comptime Hooks: type) void {
-    comptime {
-        @setEvalBranchQuota(1_000_000);
-        for (leaves(A, Hooks)) |a| {
-            for (leaves(B, Hooks)) |b| {
-                if (std.mem.eql(u8, a.name, b.name)) {
-                    @compileError("duplicate long option in visible command path: " ++ displayName(a) ++ " in " ++ @typeName(A) ++ " and " ++ @typeName(B));
-                }
-                validateNoNegationClash(a, b);
-                if (leafShort(a)) |sa| {
-                    if (leafShort(b)) |sb| {
-                        if (sa == sb) @compileError("duplicate short option in visible command path between " ++ @typeName(A) ++ " and " ++ @typeName(B));
-                    }
-                }
-            }
-        }
-    }
+pub fn isMulti(comptime T: type) bool {
+    if (@typeInfo(T) != .@"struct") return false;
+    if (!@hasDecl(T, "Item") or !@hasDecl(T, "capacity")) return false;
+    if (@TypeOf(T.Item) != type or @TypeOf(T.capacity) != usize) return false;
+    return T == Multi(T.Item, T.capacity);
 }
