@@ -29,8 +29,8 @@ pub const ArgToken = union(enum) {
 };
 
 /// Owns argv tokenization: dash syntax, short bundles, --, help, and value consumption.
-/// Callers supply value-mode lookup so the scanner can stay syntax-focused while parsers
-/// decide what each emitted token means.
+/// Callers supply value-mode and negation lookup so the scanner can stay syntax-focused
+/// while parsers decide what each emitted token means.
 pub const ArgScanner = struct {
     args: []const []const u8,
     i: usize = 0,
@@ -105,30 +105,28 @@ pub const ArgScanner = struct {
             }
 
             if (arg.len > 2 and arg[0] == '-' and arg[1] == '-') {
-                const rest = arg[2..];
-                var name: []const u8 = rest;
+                var name: []const u8 = arg[2..];
                 var value: ?[]const u8 = null;
-                var negated = false;
-                var has_inline_value = false;
 
-                if (rest.len > 3 and std.mem.startsWith(u8, rest, "no-")) {
-                    negated = true;
-                    name = rest[3..];
-                }
-
-                if (std.mem.indexOf(u8, name, "=")) |eq| {
+                if (std.mem.indexOfScalar(u8, name, '=')) |eq| {
                     value = name[eq + 1 ..];
                     name = name[0..eq];
-                    has_inline_value = true;
                 }
 
                 const norm_name = normalizeName(name, &self.name_buf);
-                if (!negated and !has_inline_value and resolver.longValueMode(norm_name) == .required) {
+                // The full name wins; `no_` is a negation only when no option has the full name.
+                const mode = resolver.longValueMode(norm_name);
+                if (mode == null and std.mem.startsWith(u8, norm_name, "no_") and resolver.longNegatable(norm_name[3..])) {
+                    self.i += 1;
+                    return .{ .option = .{ .index = current_index, .key = .{ .long = norm_name[3..] }, .negated = true, .value = value } };
+                }
+
+                if (value == null and mode == .required) {
                     value = self.takeRequiredValue();
                 }
 
                 self.i += 1;
-                return .{ .option = .{ .index = current_index, .key = .{ .long = norm_name }, .negated = negated, .value = value } };
+                return .{ .option = .{ .index = current_index, .key = .{ .long = norm_name }, .value = value } };
             }
 
             if (arg.len >= 2 and arg[0] == '-' and arg[1] != '-') {

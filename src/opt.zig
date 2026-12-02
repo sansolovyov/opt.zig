@@ -82,7 +82,7 @@ pub fn parseWith(comptime T: type, comptime Hooks: type, opts: *T, args: []const
 fn setOption(comptime T: type, comptime Hooks: type, opts: *T, opt: scanner.OptionToken) errors.ParseError!bool {
     return switch (opt.key) {
         .long => |name| if (opt.negated)
-            options.setNegated(T, Hooks, opts, name)
+            options.setNegated(T, Hooks, opts, name, opt.value)
         else
             options.setLong(T, Hooks, opts, name, opt.value),
         .short => |short| options.setShort(T, Hooks, opts, short, opt.value),
@@ -230,6 +230,11 @@ fn VisibleResolver(comptime G: type, comptime Scope: type, comptime Hooks: type)
             );
         }
 
+        pub fn longNegatable(_: @This(), name: []const u8) bool {
+            return options.longNegatable(G, Hooks, name) or
+                (Scope != void and options.longNegatable(Scope, Hooks, name));
+        }
+
         pub fn shortValueMode(_: @This(), short: u8) ?scanner.ValueMode {
             return options.combineValueMode(
                 options.shortValueMode(G, Hooks, short),
@@ -375,7 +380,9 @@ pub fn CommandParser(comptime spec: anytype) type {
             }
             writer.writeAll("Commands:\n") catch return;
             inline for (@typeInfo(@TypeOf(spec.commands)).@"struct".field_names) |field_name| {
-                writer.print("  {s}\n", .{field_name}) catch return;
+                writer.writeAll("  ") catch return;
+                writeKebab(writer, field_name) catch return;
+                writer.writeAll("\n") catch return;
             }
             writer.writeAll("\nGlobal options:\n") catch return;
             printFields(Global, Hooks, writer);
@@ -388,6 +395,10 @@ pub fn CommandParser(comptime spec: anytype) type {
     };
 }
 
+fn writeKebab(writer: anytype, name: []const u8) !void {
+    for (name) |c| try writer.writeByte(if (c == '_') '-' else c);
+}
+
 fn printFields(comptime T: type, comptime Hooks: type, writer: anytype) void {
     inline for (comptime options.leaves(T, Hooks)) |leaf| {
         const FieldType = options.LeafType(leaf);
@@ -397,6 +408,7 @@ fn printFields(comptime T: type, comptime Hooks: type, writer: anytype) void {
         else
             null;
         const type_name = comptime typeName(FieldType, Hooks);
+        const takes_value = comptime !options.isFlagType(FieldType);
 
         writer.writeAll("  ") catch return;
 
@@ -407,15 +419,13 @@ fn printFields(comptime T: type, comptime Hooks: type, writer: anytype) void {
         }
 
         writer.writeAll("--") catch return;
-        for (leaf.name) |c| {
-            writer.writeByte(if (c == '_') '-' else c) catch return;
-        }
+        writeKebab(writer, leaf.name) catch return;
 
-        if (FieldType != bool) {
+        if (takes_value) {
             writer.print(" <{s}>", .{type_name}) catch return;
         }
 
-        const name_len = leaf.name.len + 2 + (if (FieldType != bool) type_name.len + 3 else 0);
+        const name_len = leaf.name.len + 2 + (if (takes_value) type_name.len + 3 else 0);
         const pad = if (name_len < 24) 24 - name_len else 1;
         writer.writeAll(spaces[0..pad]) catch return;
 
@@ -1520,4 +1530,116 @@ test "exact enum tag wins over kebab match" {
     try std.testing.expectEqual(E.@"a-b", opts.e);
     try parseNoPositionals(Opts, &opts, &.{ "--e", "a_b" });
     try std.testing.expectEqual(E.a_b, opts.e);
+}
+
+test "flags reject values" {
+    const Opts = struct {
+        verbose: bool = false,
+        color: ?bool = null,
+    };
+
+    var opts = Opts{};
+    try std.testing.expectError(errors.ParseError.InvalidValue, parseNoPositionals(Opts, &opts, &.{"--verbose=false"}));
+    try std.testing.expectError(errors.ParseError.InvalidValue, parseNoPositionals(Opts, &opts, &.{"--verbose="}));
+    try std.testing.expectError(errors.ParseError.InvalidValue, parseNoPositionals(Opts, &opts, &.{"--color=true"}));
+    try std.testing.expect(!opts.verbose);
+    try std.testing.expectEqual(@as(?bool, null), opts.color);
+}
+
+test "optional bool is a tri-state flag" {
+    const Opts = struct {
+        color: ?bool = null,
+        pub const meta = .{ .color = .{ .short = 'c' } };
+    };
+
+    {
+        var opts = Opts{};
+        var positionals: [1][]const u8 = undefined;
+        const rest = try parse(Opts, &opts, &.{ "--color", "file" }, &positionals);
+        try std.testing.expectEqual(@as(?bool, true), opts.color);
+        try std.testing.expectEqual(@as(usize, 1), rest.len);
+    }
+    {
+        var opts = Opts{};
+        try parseNoPositionals(Opts, &opts, &.{"-c"});
+        try std.testing.expectEqual(@as(?bool, true), opts.color);
+    }
+    {
+        var opts = Opts{};
+        try parseNoPositionals(Opts, &opts, &.{"--no-color"});
+        try std.testing.expectEqual(@as(?bool, false), opts.color);
+    }
+
+    var buf: [512]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&buf);
+    printUsage(Opts, &writer);
+    try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "-c, --color ") != null);
+    try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "<") == null);
+}
+
+test "negation rejects inline values" {
+    const Opts = struct {
+        verbose: bool = true,
+        config: ?[]const u8 = "a.conf",
+    };
+
+    var opts = Opts{};
+    try std.testing.expectError(errors.ParseError.InvalidValue, parseNoPositionals(Opts, &opts, &.{"--no-verbose=x"}));
+    try std.testing.expectError(errors.ParseError.InvalidValue, parseNoPositionals(Opts, &opts, &.{"--no-config="}));
+    try std.testing.expect(opts.verbose);
+    try std.testing.expectEqualStrings("a.conf", opts.config.?);
+}
+
+test "full option name wins over negation" {
+    const Net = struct { no_delay: bool = false };
+    const Opts = struct {
+        no_cache: bool = false,
+        no_proxy: []const u8 = "",
+        net: Net = .{},
+        port: u16 = 1,
+    };
+
+    var opts = Opts{};
+    try parseNoPositionals(Opts, &opts, &.{ "--no-cache", "--no-proxy", "localhost", "--net-no-delay" });
+    try std.testing.expect(opts.no_cache);
+    try std.testing.expectEqualStrings("localhost", opts.no_proxy);
+    try std.testing.expect(opts.net.no_delay);
+
+    // `--no-no-cache` negates the `no_cache` flag itself.
+    try parseNoPositionals(Opts, &opts, &.{"--no-no-cache"});
+    try std.testing.expect(!opts.no_cache);
+
+    // Only negatable options have a `--no-*` form.
+    try std.testing.expectError(errors.ParseError.UnknownOption, parseNoPositionals(Opts, &opts, &.{"--no-port"}));
+    try std.testing.expectError(errors.ParseError.UnknownOption, parseNoPositionals(Opts, &opts, &.{"--no-"}));
+}
+
+test "CommandParser negation resolves across visible scopes" {
+    const Global = struct { cache: bool = true };
+    const Run = struct { no_wait: bool = false };
+    const Cli = CommandParser(.{
+        .global = Global,
+        .commands = .{ .run = Run },
+    });
+
+    var positionals: [1][]const u8 = undefined;
+    const parsed = try Cli.parse(&.{ "run", "--no-cache", "--no-wait" }, &positionals);
+    try std.testing.expect(!parsed.global.cache);
+    try std.testing.expect(parsed.command.run.no_wait);
+}
+
+test "CommandParser usage prints kebab command names" {
+    const Cli = CommandParser(.{
+        .global = struct {},
+        .commands = .{ .dry_run = struct {} },
+    });
+
+    var positionals: [1][]const u8 = undefined;
+    _ = try Cli.parse(&.{"dry-run"}, &positionals);
+
+    var buf: [512]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&buf);
+    Cli.printUsage(&writer);
+    try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "  dry-run\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "dry_run") == null);
 }

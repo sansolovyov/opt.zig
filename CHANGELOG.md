@@ -8,6 +8,11 @@
 - Enum values now also accept kebab spelling (`low-power` for `low_power`).
 - Unsupported option field types are now compile errors instead of runtime `InvalidValue`.
 - Long option names longer than 128 bytes no longer match a truncated option name.
+- Flags (`bool`, `?bool`) reject values: `--verbose=false` is now `InvalidValue` instead of silently setting `true`.
+- `--no-flag` on a `?bool` sets `false` (was `null`); `?bool` no longer shows `<?>` in help.
+- `--no-x=value` is now `InvalidValue` instead of ignoring the value.
+- Options named `no_*` are reachable: a full option name wins over `--no-*` negation, and `x` next to a negatable `no_x` is a compile error. `--no-x` for a non-negatable `x` is now `UnknownOption` (was `InvalidValue`).
+- `CommandParser.printUsage` prints command names in kebab form, as they are typed.
 
 ## v0.2.0 - 2026-06-25
 

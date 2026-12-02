@@ -176,8 +176,8 @@ The `--no-*` prefix negates options:
 
 | Field type | `--no-flag` behavior |
 |------------|---------------------|
-| `bool` | sets to `false` |
-| `?T` (optional) | sets to `null` |
+| `bool`, `?bool` | sets to `false` |
+| `?T` (other optionals) | sets to `null` |
 | any (with `no_value`) | sets to `no_value` |
 
 ```zig
@@ -191,6 +191,10 @@ const Opts = struct {
     };
 };
 ```
+
+`bool` and `?bool` are flags: `--verbose` sets `true`, and any value (`--verbose=false`, `--no-verbose=x`) is `error.InvalidValue`. `?bool` is a tri-state: `null` until `--flag` or `--no-flag` is given.
+
+Only the field types above have a `--no-*` form; `--no-port` on a `u16` is `error.UnknownOption`. A full option name wins over negation, so a field `no_cache` is set by `--no-cache`. Declaring both `cache` and `no_cache` when `cache` is negatable is a compile error, since `--no-cache` would be ambiguous.
 
 ## Value-optional flags with `flag_value`
 

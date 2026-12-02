@@ -108,10 +108,19 @@ fn pathValue(comptime T: type, comptime value: T, comptime path: []const []const
     return pathValue(@FieldType(T, path[0]), @field(value, path[0]), path[1..]);
 }
 
-fn leafValueMode(comptime leaf: Leaf) scanner.ValueMode {
+/// `bool` and `?bool` are flags: they never take a value.
+pub fn isFlagType(comptime F: type) bool {
+    return F == bool or F == ?bool;
+}
+
+/// Whether `--no-<name>` applies to the leaf.
+fn isNegatable(comptime leaf: Leaf) bool {
     const F = LeafType(leaf);
-    if (F == bool) return .none;
-    if (@typeInfo(F) == .optional and @typeInfo(F).optional.child == bool) return .none;
+    return hasMeta(leaf.Owner, leaf.field, "no_value") or F == bool or @typeInfo(F) == .optional;
+}
+
+fn leafValueMode(comptime leaf: Leaf) scanner.ValueMode {
+    if (isFlagType(LeafType(leaf))) return .none;
     if (hasMeta(leaf.Owner, leaf.field, "flag_value")) return .optional_inline;
     return .required;
 }
@@ -121,6 +130,14 @@ pub fn longValueMode(comptime T: type, comptime Hooks: type, name: []const u8) ?
         if (std.mem.eql(u8, leaf.name, name)) return comptime leafValueMode(leaf);
     }
     return null;
+}
+
+pub fn longNegatable(comptime T: type, comptime Hooks: type, name: []const u8) bool {
+    inline for (comptime leaves(T, Hooks)) |leaf| {
+        if (comptime !isNegatable(leaf)) continue;
+        if (std.mem.eql(u8, leaf.name, name)) return true;
+    }
+    return false;
 }
 
 pub fn shortValueMode(comptime T: type, comptime Hooks: type, short: u8) ?scanner.ValueMode {
@@ -145,13 +162,19 @@ pub fn OptionStructResolver(comptime T: type, comptime Hooks: type) type {
             return longValueModeFor(T, Hooks, name);
         }
 
+        pub fn longNegatable(_: @This(), name: []const u8) bool {
+            return longNegatableFor(T, Hooks, name);
+        }
+
         pub fn shortValueMode(_: @This(), short: u8) ?scanner.ValueMode {
             return shortValueModeFor(T, Hooks, short);
         }
     };
 }
 
+// Aliases so the resolver methods above can forward without shadowing their own names.
 const longValueModeFor = longValueMode;
+const longNegatableFor = longNegatable;
 const shortValueModeFor = shortValueMode;
 
 pub fn setLong(comptime T: type, comptime Hooks: type, opts: *T, name: []const u8, value: ?[]const u8) errors.ParseError!bool {
@@ -164,10 +187,13 @@ pub fn setLong(comptime T: type, comptime Hooks: type, opts: *T, name: []const u
     return false;
 }
 
-pub fn setNegated(comptime T: type, comptime Hooks: type, opts: *T, name: []const u8) errors.ParseError!bool {
+pub fn setNegated(comptime T: type, comptime Hooks: type, opts: *T, name: []const u8, value: ?[]const u8) errors.ParseError!bool {
     inline for (comptime leaves(T, Hooks)) |leaf| {
+        if (comptime !isNegatable(leaf)) continue;
         if (std.mem.eql(u8, leaf.name, name)) {
-            try setNegatedValue(leaf.Owner, pathPtr(T, opts, leaf.parents), leaf.field);
+            // `--no-x=value` is meaningless.
+            if (value != null) return errors.ParseError.InvalidValue;
+            setNegatedValue(leaf.Owner, pathPtr(T, opts, leaf.parents), leaf.field);
             return true;
         }
     }
@@ -186,40 +212,26 @@ pub fn setShort(comptime T: type, comptime Hooks: type, opts: *T, short: u8, val
     return false;
 }
 
-fn setNegatedValue(comptime T: type, opts: *T, comptime field_name: []const u8) errors.ParseError!void {
+fn setNegatedValue(comptime T: type, opts: *T, comptime field_name: []const u8) void {
     const F = @FieldType(T, field_name);
 
     if (comptime hasMeta(T, field_name, "no_value")) {
         @field(opts, field_name) = metaValue(T, field_name, "no_value");
-        return;
-    }
-
-    // Bool fields: --no-foo sets to false
-    if (F == bool) {
+    } else if (comptime isFlagType(F)) {
+        // Flags: --no-foo sets to false (`?bool` is a tri-state: unset/true/false)
         @field(opts, field_name) = false;
-        return;
-    }
-
-    // Optional fields: --no-foo sets to null
-    if (@typeInfo(F) == .optional) {
+    } else {
+        // Other optionals: --no-foo sets to null
         @field(opts, field_name) = null;
-        return;
     }
-
-    // No no_value in meta and not bool/optional - error
-    return errors.ParseError.InvalidValue;
 }
 
 fn setValue(comptime T: type, comptime Hooks: type, opts: *T, comptime field_name: []const u8, value: ?[]const u8) errors.ParseError!void {
     const F = @FieldType(T, field_name);
 
-    // Bool fields are flags (no value needed)
-    if (F == bool) {
-        @field(opts, field_name) = true;
-        return;
-    }
-
-    if (@typeInfo(F) == .optional and @typeInfo(F).optional.child == bool and value == null) {
+    // Flags never take a value: `--verbose=false` is an error, not `true`.
+    if (comptime isFlagType(F)) {
+        if (value != null) return errors.ParseError.InvalidValue;
         @field(opts, field_name) = true;
         return;
     }
@@ -378,6 +390,17 @@ fn isValueType(comptime T: type, comptime Hooks: type) bool {
     return T == bool or isBuiltinScalar(T);
 }
 
+/// `--no-<b>` would be ambiguous: `a` is spelled `no_<b>` and `b` can be negated.
+fn negationClash(comptime a: Leaf, comptime b: Leaf) bool {
+    return isNegatable(b) and std.mem.eql(u8, a.name, "no_" ++ b.name);
+}
+
+fn validateNoNegationClash(comptime a: Leaf, comptime b: Leaf) void {
+    if (negationClash(a, b) or negationClash(b, a)) {
+        @compileError("ambiguous option names: " ++ displayName(a) ++ " and " ++ displayName(b) ++ " (negation of the other)");
+    }
+}
+
 fn displayName(comptime leaf: Leaf) []const u8 {
     comptime {
         var buf: [leaf.name.len]u8 = undefined;
@@ -436,6 +459,7 @@ pub fn validateOptionStruct(comptime T: type, comptime Hooks: type) void {
                 if (std.mem.eql(u8, leaf.name, other.name)) {
                     @compileError("duplicate long option " ++ displayName(leaf) ++ " in " ++ @typeName(T));
                 }
+                validateNoNegationClash(leaf, other);
                 if (leafShort(leaf)) |a| {
                     if (leafShort(other)) |b| {
                         if (a == b) @compileError("duplicate short option in " ++ @typeName(T) ++ ": " ++ displayName(leaf) ++ " and " ++ displayName(other));
@@ -454,6 +478,7 @@ pub fn validateNoDuplicatesBetween(comptime A: type, comptime B: type, comptime 
                 if (std.mem.eql(u8, a.name, b.name)) {
                     @compileError("duplicate long option in visible command path: " ++ displayName(a) ++ " in " ++ @typeName(A) ++ " and " ++ @typeName(B));
                 }
+                validateNoNegationClash(a, b);
                 if (leafShort(a)) |sa| {
                     if (leafShort(b)) |sb| {
                         if (sa == sb) @compileError("duplicate short option in visible command path between " ++ @typeName(A) ++ " and " ++ @typeName(B));
