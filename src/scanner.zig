@@ -2,6 +2,10 @@ const std = @import("std");
 
 pub const ValueMode = enum { none, required, optional_inline };
 
+/// Longest long-option name (without `--`) the scanner normalizes; option structs are
+/// validated against it at comptime.
+pub const max_name_len = 128;
+
 pub const OptionKey = union(enum) {
     long: []const u8,
     short: u8,
@@ -32,7 +36,7 @@ pub const ArgScanner = struct {
     i: usize = 0,
     short_i: usize = 0,
     stop_options: bool = false,
-    name_buf: [64]u8 = undefined,
+    name_buf: [max_name_len]u8 = undefined,
 
     pub fn init(args: []const []const u8, start_index: usize) ArgScanner {
         return .{ .args = args, .i = start_index };
@@ -141,11 +145,8 @@ pub const ArgScanner = struct {
 };
 
 fn normalizeName(name: []const u8, buf: []u8) []const u8 {
-    var j: usize = 0;
-    for (name) |c| {
-        if (j >= buf.len) break;
-        buf[j] = if (c == '-') '_' else c;
-        j += 1;
-    }
-    return buf[0..j];
+    // Longer than any valid option: return as-is so it cannot match a truncated name.
+    if (name.len > buf.len) return name;
+    for (name, 0..) |c, j| buf[j] = if (c == '-') '_' else c;
+    return buf[0..name.len];
 }

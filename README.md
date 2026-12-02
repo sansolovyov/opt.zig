@@ -58,7 +58,9 @@ pub fn main(init: std.process.Init) !void {
 - **Custom parsers** - `parse` in meta for octal, special formats, validation
 - **Repeatable options** - `Multi(T, capacity)` for `-x foo -x bar`
 - **Subcommands** - `CommandParser` for git-style and nested command CLIs
-- **Type support** - strings, integers, bools, enums, optionals
+- **Nested option structs** - `stream.thermal.bitrate` becomes `--stream-thermal-bitrate`
+- **Custom scalar hooks** - one value parser shared with config decoders such as kdl.zig
+- **Type support** - strings, integers, floats, bools, enums, optionals
 
 ## Installation
 
@@ -112,9 +114,17 @@ const parsed = try Cli.parse(args, &positionals_buf);
 
 The result contains `global`, `command`, `command_name`, `command_index`, and `positionals`. The `positionals` slice uses the caller-owned buffer.
 
-### `printUsage(T, writer) void`
+### `parseWith(T, Hooks, *T, args, positionals_buf) ![][]const u8`
+
+Like `parse`, with [custom scalar hooks](#custom-scalar-hooks). `CommandParser` takes the same hooks as `.hooks` in its spec.
+
+### `printUsage(T, writer) void` / `printUsageWith(T, Hooks, writer) void`
 
 Print help text to a writer (such as `*std.Io.Writer`). Flush buffered writers after printing.
+
+### `parseValue(T, Hooks, text) !T`
+
+Parse a single value with the same rules as the CLI.
 
 ### `Multi(T, capacity) type`
 
@@ -229,6 +239,67 @@ const Opts = struct {
 // --chmod 899    → error (invalid octal)
 // --no-chmod     → null
 ```
+
+## Nested option structs
+
+A struct-typed field is a section. Its fields become options prefixed with the section name, so a config shaped like a sectioned file maps to flat flags:
+
+```zig
+const Thermal = struct {
+    bitrate: u32 = 2000,
+    pub const meta = .{ .bitrate = .{ .help = "Thermal bitrate" } };
+};
+const Opts = struct {
+    stream: struct { thermal: Thermal = .{} } = .{},
+    rs: struct { yaw_sign: f32 = 1 } = .{},
+};
+
+// --stream-thermal-bitrate 4000 --rs-yaw-sign -1
+```
+
+Each section struct may declare its own `meta`. Help shows the effective default, so a parent default such as `rs: Rs = .{ .yaw_sign = -1 }` wins over `Rs`'s own default. Flattened names must be unique: `stream.thermal_bitrate` next to `stream.thermal.bitrate` is a compile error. A section field cannot take `short`, `flag_value`, or `no_value`. Optional sections (`?Section`) are not supported.
+
+## Custom scalar hooks
+
+Types that opt.zig does not parse itself (addresses, domain enums with aliases) go through a hooks type. It has the same shape as kdl.zig decode options, with option text in place of a KDL node:
+
+```zig
+const Hooks = struct {
+    /// Treat T as a single value, not a nested section. Required for structs and unions.
+    pub fn isScalar(comptime T: type) bool {
+        return T == std.Io.net.IpAddress;
+    }
+
+    /// Tried first for every value type. Return null to fall back to built-in parsing.
+    pub fn decodeScalar(comptime T: type, text: []const u8) !?T {
+        if (T == std.Io.net.IpAddress) return try std.Io.net.IpAddress.parseLiteral(text);
+        if (T == Orientation) return Orientation.parse(text);
+        return null;
+    }
+};
+
+_ = try opt.parseWith(Opts, Hooks, &opts, args, &positionals_buf);
+```
+
+To share one value parser between a KDL file and the CLI, write it once and call it from both hooks:
+
+```zig
+fn parseValue(comptime T: type, text: []const u8) !?T { ... }
+
+const KdlHooks = struct {
+    pub const isScalar = CliHooks.isScalar;
+    pub fn decodeScalar(comptime T: type, node: *const kdl.Node) !?T {
+        if (!isScalar(T) and T != Orientation) return null;
+        return parseValue(T, try kdl.nodeString(node));
+    }
+};
+const CliHooks = struct {
+    pub fn isScalar(comptime T: type) bool { return T == std.Io.net.IpAddress; }
+    pub fn decodeScalar(comptime T: type, text: []const u8) !?T { return parseValue(T, text); }
+};
+```
+
+A hook error or a null for an `isScalar` type becomes `error.InvalidValue`. A field's `meta.parse` wins over hooks. Enum values match their tag exactly or in kebab form (`low-power` for `low_power`), the same rule kdl.zig uses.
 
 ## Subcommands
 

@@ -21,6 +21,10 @@
 //!       if (e == error.Help) opt.printUsage(Options, stdout);
 //!       return e;
 //!   };
+//!
+//! Nested struct fields become prefixed options (`stream.thermal.bitrate` is
+//! `--stream-thermal-bitrate`). Custom value types are parsed through hooks with the same
+//! shape as kdl.zig decode options; see `parseWith`.
 
 const std = @import("std");
 const scanner = @import("scanner.zig");
@@ -29,39 +33,60 @@ const errors = @import("errors.zig");
 
 pub const ParseError = errors.ParseError;
 
+/// Hooks that add no custom scalar types.
+pub const NoHooks = options.NoHooks;
+
 pub fn Multi(comptime Elem: type, comptime capacity: usize) type {
     return options.Multi(Elem, capacity);
 }
 
+/// Parse one option value the way `parseWith(T, Hooks, ...)` would. Useful to share the
+/// exact CLI value rules with other config sources.
+pub fn parseValue(comptime T: type, comptime Hooks: type, text: []const u8) errors.ParseError!T {
+    return options.parseValue(T, Hooks, text);
+}
+
 /// Parse args into opts struct. Returns remaining positional args in positionals_buf.
 pub fn parse(comptime T: type, opts: *T, args: []const []const u8, positionals_buf: [][]const u8) errors.ParseError![]const []const u8 {
-    comptime options.validateOptionStruct(T);
+    return parseWith(T, NoHooks, opts, args, positionals_buf);
+}
 
-    const fields = @typeInfo(T).@"struct".field_names;
-    const has_meta = @hasDecl(T, "meta");
+/// Like `parse`, with custom scalar hooks. `Hooks` may declare:
+///
+///   pub fn isScalar(comptime T: type) bool          // T is a leaf value, not a nested section
+///   pub fn decodeScalar(comptime T: type, text: []const u8) !?T
+///
+/// `decodeScalar` is tried first for every value type; null falls back to built-in parsing
+/// (an error for types marked by `isScalar`). Field `meta.parse` still wins over hooks.
+pub fn parseWith(comptime T: type, comptime Hooks: type, opts: *T, args: []const []const u8, positionals_buf: [][]const u8) errors.ParseError![]const []const u8 {
+    comptime options.validateOptionStruct(T, Hooks);
 
     var pos_idx: usize = 0;
     var arg_scanner = scanner.ArgScanner.init(args, 0);
-    const resolver = options.OptionStructResolver(T){};
+    const resolver = options.OptionStructResolver(T, Hooks){};
     while (arg_scanner.next(resolver)) |token| {
         switch (token) {
             .help => return errors.ParseError.Help,
             .end_options => {},
             .positional => |pos| try appendPositional(positionals_buf, &pos_idx, pos.value),
             .option => |opt| {
-                const found = try switch (opt.key) {
-                    .long => |name| if (opt.negated)
-                        options.setFieldNegated(T, fields, has_meta, opts, name)
-                    else
-                        options.setField(T, fields, has_meta, opts, name, opt.value),
-                    .short => |short| options.setFieldByShort(T, fields, has_meta, opts, short, opt.value),
-                };
+                const found = try setOption(T, Hooks, opts, opt);
                 if (!found) return errors.ParseError.UnknownOption;
             },
         }
     }
 
     return positionals_buf[0..pos_idx];
+}
+
+fn setOption(comptime T: type, comptime Hooks: type, opts: *T, opt: scanner.OptionToken) errors.ParseError!bool {
+    return switch (opt.key) {
+        .long => |name| if (opt.negated)
+            options.setNegated(T, Hooks, opts, name)
+        else
+            options.setLong(T, Hooks, opts, name, opt.value),
+        .short => |short| options.setShort(T, Hooks, opts, short, opt.value),
+    };
 }
 
 fn appendPositional(positionals_buf: [][]const u8, pos_idx: *usize, arg: []const u8) errors.ParseError!void {
@@ -74,6 +99,11 @@ const spaces = "                        "; // 24 spaces
 
 /// Print usage/help for opts struct
 pub fn printUsage(comptime T: type, writer: anytype) void {
+    printUsageWith(T, NoHooks, writer);
+}
+
+/// Print usage/help for an opts struct parsed with `parseWith(T, Hooks, ...)`.
+pub fn printUsageWith(comptime T: type, comptime Hooks: type, writer: anytype) void {
     const has_about = @hasDecl(T, "about");
 
     if (has_about) {
@@ -89,17 +119,25 @@ pub fn printUsage(comptime T: type, writer: anytype) void {
     }
 
     writer.writeAll("Options:\n") catch return;
-    printFields(T, writer);
+    printFields(T, Hooks, writer);
     writer.writeAll("  -h, --help                  Show this help\n") catch return;
 }
 
-fn typeName(comptime T: type) [:0]const u8 {
+fn typeName(comptime T: type, comptime Hooks: type) []const u8 {
     if (T == []const u8) return "str";
-    if (@typeInfo(T) == .optional) return typeName(@typeInfo(T).optional.child);
-    if (options.listElemType(T)) |Elem| return typeName(Elem);
-    if (@typeInfo(T) == .int) return @typeName(T);
+    if (@typeInfo(T) == .optional) return typeName(@typeInfo(T).optional.child, Hooks);
+    if (options.isCustomScalar(T, Hooks)) return shortTypeName(T);
+    if (options.listElemType(T)) |Elem| return typeName(Elem, Hooks);
+    if (@typeInfo(T) == .int or @typeInfo(T) == .float) return @typeName(T);
     if (@typeInfo(T) == .@"enum") return "enum";
     return "?";
+}
+
+/// Last segment of a type name: `std.Io.net.IpAddress` -> `IpAddress`.
+fn shortTypeName(comptime T: type) []const u8 {
+    const full = @typeName(T);
+    const start = if (comptime std.mem.lastIndexOfScalar(u8, full, '.')) |dot| dot + 1 else 0;
+    return full[start..];
 }
 
 fn commandPayloadType(comptime command_spec: anytype) type {
@@ -149,162 +187,89 @@ fn commandSpecOptions(comptime command_spec: anytype) type {
     return if (commandSpecIsBranch(command_spec)) command_spec.options else command_spec;
 }
 
-fn validateNoDuplicateOptionsBetween(comptime A: type, comptime B: type) void {
-    const a_fields = @typeInfo(A).@"struct".field_names;
-    const b_fields = @typeInfo(B).@"struct".field_names;
+fn specHooks(comptime spec: anytype) type {
+    return if (@hasField(@TypeOf(spec), "hooks")) spec.hooks else NoHooks;
+}
 
-    inline for (a_fields) |a_field| {
-        inline for (b_fields) |b_field| {
-            if (std.mem.eql(u8, a_field, b_field)) {
-                @compileError("duplicate long option in visible command path: " ++ @typeName(A) ++ "." ++ a_field ++ " and " ++ @typeName(B) ++ "." ++ b_field);
-            }
-        }
-
-        if (options.optionShort(A, a_field)) |a_short| {
-            inline for (b_fields) |b_field| {
-                if (options.optionShort(B, b_field)) |b_short| {
-                    if (a_short == b_short) {
-                        @compileError("duplicate short option in visible command path between " ++ @typeName(A) ++ " and " ++ @typeName(B));
-                    }
-                }
-            }
+fn validateCommandsAgainstScope(comptime commands: anytype, comptime Scope: type, comptime Hooks: type) void {
+    inline for (@typeInfo(@TypeOf(commands)).@"struct".field_names) |field_name| {
+        const command_spec = @field(commands, field_name);
+        const Opts = commandSpecOptions(command_spec);
+        options.validateNoDuplicatesBetween(Scope, Opts, Hooks);
+        if (comptime commandSpecIsBranch(command_spec)) {
+            validateCommandsAgainstScope(command_spec.commands, Scope, Hooks);
         }
     }
 }
 
-fn validateCommandsAgainstScope(comptime commands: anytype, comptime Scope: type) void {
+fn validateCommandTree(comptime commands: anytype, comptime Hooks: type) void {
     inline for (@typeInfo(@TypeOf(commands)).@"struct".field_names) |field_name| {
         const command_spec = @field(commands, field_name);
         const Opts = commandSpecOptions(command_spec);
-        validateNoDuplicateOptionsBetween(Scope, Opts);
+        options.validateOptionStruct(Opts, Hooks);
         if (comptime commandSpecIsBranch(command_spec)) {
-            validateCommandsAgainstScope(command_spec.commands, Scope);
-        }
-    }
-}
-
-fn validateCommandTree(comptime commands: anytype) void {
-    inline for (@typeInfo(@TypeOf(commands)).@"struct".field_names) |field_name| {
-        const command_spec = @field(commands, field_name);
-        const Opts = commandSpecOptions(command_spec);
-        options.validateOptionStruct(Opts);
-        if (comptime commandSpecIsBranch(command_spec)) {
-            validateCommandsAgainstScope(command_spec.commands, Opts);
-            validateCommandTree(command_spec.commands);
+            validateCommandsAgainstScope(command_spec.commands, Opts, Hooks);
+            validateCommandTree(command_spec.commands, Hooks);
         }
     }
 }
 
 fn validateCommandParserSpec(comptime spec: anytype) void {
-    options.validateOptionStruct(spec.global);
-    validateCommandsAgainstScope(spec.commands, spec.global);
-    validateCommandTree(spec.commands);
+    const Hooks = specHooks(spec);
+    options.validateOptionStruct(spec.global, Hooks);
+    validateCommandsAgainstScope(spec.commands, spec.global, Hooks);
+    validateCommandTree(spec.commands, Hooks);
 }
 
-fn VisibleResolver(comptime G: type, comptime Scope: type) type {
+fn VisibleResolver(comptime G: type, comptime Scope: type, comptime Hooks: type) type {
     return struct {
-        const g_fields = @typeInfo(G).@"struct".field_names;
-        const g_has_meta = @hasDecl(G, "meta");
-        const scope_fields = if (Scope != void) @typeInfo(Scope).@"struct".field_names else &[_][:0]const u8{};
-        const scope_has_meta = if (Scope != void) @hasDecl(Scope, "meta") else false;
-
         pub fn longValueMode(_: @This(), name: []const u8) ?scanner.ValueMode {
             return options.combineValueMode(
-                options.longOptionValueMode(G, g_fields, g_has_meta, name),
-                if (Scope != void) options.longOptionValueMode(Scope, scope_fields, scope_has_meta, name) else null,
+                options.longValueMode(G, Hooks, name),
+                if (Scope != void) options.longValueMode(Scope, Hooks, name) else null,
             );
         }
 
         pub fn shortValueMode(_: @This(), short: u8) ?scanner.ValueMode {
             return options.combineValueMode(
-                options.shortOptionValueMode(G, g_fields, g_has_meta, short),
-                if (Scope != void) options.shortOptionValueMode(Scope, scope_fields, scope_has_meta, short) else null,
+                options.shortValueMode(G, Hooks, short),
+                if (Scope != void) options.shortValueMode(Scope, Hooks, short) else null,
             );
         }
     };
 }
 
-fn setLongInVisible(
-    comptime G: type,
-    comptime Scope: type,
-    global: *G,
-    scope: ?*Scope,
-    name: []const u8,
-    is_negated: bool,
-    value: ?[]const u8,
-) errors.ParseError!bool {
-    const g_fields = @typeInfo(G).@"struct".field_names;
-    const g_has_meta = @hasDecl(G, "meta");
-    const global_found = try if (is_negated)
-        options.setFieldNegated(G, g_fields, g_has_meta, global, name)
-    else
-        options.setField(G, g_fields, g_has_meta, global, name, value);
-    if (global_found) return true;
-
-    if (comptime Scope != void) {
-        const scope_fields = @typeInfo(Scope).@"struct".field_names;
-        const scope_has_meta = @hasDecl(Scope, "meta");
-        return try if (is_negated)
-            options.setFieldNegated(Scope, scope_fields, scope_has_meta, scope.?, name)
-        else
-            options.setField(Scope, scope_fields, scope_has_meta, scope.?, name, value);
-    }
-
-    return false;
-}
-
-fn setShortInVisible(
-    comptime G: type,
-    comptime Scope: type,
-    global: *G,
-    scope: ?*Scope,
-    short: u8,
-    value: ?[]const u8,
-) errors.ParseError!bool {
-    const g_fields = @typeInfo(G).@"struct".field_names;
-    const g_has_meta = @hasDecl(G, "meta");
-    const global_found = try options.setFieldByShort(G, g_fields, g_has_meta, global, short, value);
-    if (global_found) return true;
-
-    if (comptime Scope != void) {
-        const scope_fields = @typeInfo(Scope).@"struct".field_names;
-        const scope_has_meta = @hasDecl(Scope, "meta");
-        return try options.setFieldByShort(Scope, scope_fields, scope_has_meta, scope.?, short, value);
-    }
-
-    return false;
-}
-
 fn setOptionInVisible(
     comptime G: type,
     comptime Scope: type,
+    comptime Hooks: type,
     global: *G,
     scope: ?*Scope,
     opt: scanner.OptionToken,
 ) errors.ParseError!bool {
-    return switch (opt.key) {
-        .long => |name| setLongInVisible(G, Scope, global, scope, name, opt.negated, opt.value),
-        .short => |short| setShortInVisible(G, Scope, global, scope, short, opt.value),
-    };
+    if (try setOption(G, Hooks, global, opt)) return true;
+    if (comptime Scope != void) return try setOption(Scope, Hooks, scope.?, opt);
+    return false;
 }
 
 fn parseRemainingInVisible(
     comptime G: type,
     comptime Scope: type,
+    comptime Hooks: type,
     global: *G,
     scope: *Scope,
     arg_scanner: *scanner.ArgScanner,
     positionals_buf: [][]const u8,
     pos_idx: *usize,
 ) errors.ParseError!void {
-    const resolver = VisibleResolver(G, Scope){};
+    const resolver = VisibleResolver(G, Scope, Hooks){};
     while (arg_scanner.next(resolver)) |token| {
         switch (token) {
             .help => return errors.ParseError.Help,
             .end_options => {},
             .positional => |pos| try appendPositional(positionals_buf, pos_idx, pos.value),
             .option => |opt| {
-                const found = try setOptionInVisible(G, Scope, global, scope, opt);
+                const found = try setOptionInVisible(G, Scope, Hooks, global, scope, opt);
                 if (!found) return errors.ParseError.UnknownOption;
             },
         }
@@ -314,6 +279,7 @@ fn parseRemainingInVisible(
 fn parseCommandIn(
     comptime G: type,
     comptime Scope: type,
+    comptime Hooks: type,
     comptime commands: anytype,
     global: *G,
     scope: ?*Scope,
@@ -323,13 +289,13 @@ fn parseCommandIn(
 ) errors.ParseError!commandFound(commands) {
     const command_fields = @typeInfo(@TypeOf(commands)).@"struct".field_names;
 
-    const resolver = VisibleResolver(G, Scope){};
+    const resolver = VisibleResolver(G, Scope, Hooks){};
     while (arg_scanner.next(resolver)) |token| {
         switch (token) {
             .help => return errors.ParseError.Help,
             .end_options => return errors.ParseError.MissingCommand,
             .option => |opt| {
-                const found = try setOptionInVisible(G, Scope, global, scope, opt);
+                const found = try setOptionInVisible(G, Scope, Hooks, global, scope, opt);
                 if (!found) return errors.ParseError.UnknownOption;
             },
             .positional => |pos| {
@@ -338,7 +304,7 @@ fn parseCommandIn(
                         const command_spec = @field(commands, field_name);
                         if (comptime commandSpecIsBranch(command_spec)) {
                             var branch_options = command_spec.options{};
-                            const child = try parseCommandIn(G, command_spec.options, command_spec.commands, global, &branch_options, arg_scanner, positionals_buf, pos_idx);
+                            const child = try parseCommandIn(G, command_spec.options, Hooks, command_spec.commands, global, &branch_options, arg_scanner, positionals_buf, pos_idx);
                             const payload: commandPayloadType(command_spec) = .{
                                 .options = branch_options,
                                 .command_name = child.command_name,
@@ -352,7 +318,7 @@ fn parseCommandIn(
                             };
                         } else {
                             var command_options = command_spec{};
-                            try parseRemainingInVisible(G, command_spec, global, &command_options, arg_scanner, positionals_buf, pos_idx);
+                            try parseRemainingInVisible(G, command_spec, Hooks, global, &command_options, arg_scanner, positionals_buf, pos_idx);
                             return .{
                                 .command = @unionInit(commandUnion(commands), field_name, command_options),
                                 .command_name = pos.value,
@@ -376,6 +342,7 @@ pub fn CommandParser(comptime spec: anytype) type {
         }
 
         const Self = @This();
+        const Hooks = specHooks(spec);
 
         pub const Global = spec.global;
         pub const Command = commandUnion(spec.commands);
@@ -392,7 +359,7 @@ pub fn CommandParser(comptime spec: anytype) type {
             var global = Global{};
             var arg_scanner = scanner.ArgScanner.init(args, 0);
             var pos_idx: usize = 0;
-            const found = try parseCommandIn(Global, void, spec.commands, &global, null, &arg_scanner, positionals_buf, &pos_idx);
+            const found = try parseCommandIn(Global, void, Hooks, spec.commands, &global, null, &arg_scanner, positionals_buf, &pos_idx);
             return .{
                 .global = global,
                 .command = found.command,
@@ -411,34 +378,25 @@ pub fn CommandParser(comptime spec: anytype) type {
                 writer.print("  {s}\n", .{field_name}) catch return;
             }
             writer.writeAll("\nGlobal options:\n") catch return;
-            printFields(Global, writer);
+            printFields(Global, Hooks, writer);
         }
 
         pub fn printCommandUsage(comptime tag: std.meta.Tag(Command), writer: anytype) void {
             const command_spec = @field(spec.commands, @tagName(tag));
-            if (comptime commandSpecIsBranch(command_spec)) {
-                printFields(command_spec.options, writer);
-            } else {
-                printFields(command_spec, writer);
-            }
+            printFields(commandSpecOptions(command_spec), Hooks, writer);
         }
     };
 }
 
-fn printFields(comptime T: type, writer: anytype) void {
-    const info = @typeInfo(T).@"struct";
-    const has_meta = @hasDecl(T, "meta");
-
-    inline for (info.field_names, info.field_types, info.field_attrs) |field_name, FieldType, attrs| {
-        const short: ?u8 = if (has_meta and @hasField(@TypeOf(T.meta), field_name)) blk: {
-            const m = @field(T.meta, field_name);
-            break :blk if (@hasField(@TypeOf(m), "short")) m.short else null;
-        } else null;
-
-        const help: ?[]const u8 = if (has_meta and @hasField(@TypeOf(T.meta), field_name)) blk: {
-            const m = @field(T.meta, field_name);
-            break :blk if (@hasField(@TypeOf(m), "help")) m.help else null;
-        } else null;
+fn printFields(comptime T: type, comptime Hooks: type, writer: anytype) void {
+    inline for (comptime options.leaves(T, Hooks)) |leaf| {
+        const FieldType = options.LeafType(leaf);
+        const short = comptime options.leafShort(leaf);
+        const help: ?[]const u8 = comptime if (options.hasMeta(leaf.Owner, leaf.field, "help"))
+            options.metaValue(leaf.Owner, leaf.field, "help")
+        else
+            null;
+        const type_name = comptime typeName(FieldType, Hooks);
 
         writer.writeAll("  ") catch return;
 
@@ -449,15 +407,15 @@ fn printFields(comptime T: type, writer: anytype) void {
         }
 
         writer.writeAll("--") catch return;
-        for (field_name) |c| {
+        for (leaf.name) |c| {
             writer.writeByte(if (c == '_') '-' else c) catch return;
         }
 
         if (FieldType != bool) {
-            writer.print(" <{s}>", .{typeName(FieldType)}) catch return;
+            writer.print(" <{s}>", .{type_name}) catch return;
         }
 
-        const name_len = field_name.len + 2 + (if (FieldType != bool) typeName(FieldType).len + 3 else 0);
+        const name_len = leaf.name.len + 2 + (if (FieldType != bool) type_name.len + 3 else 0);
         const pad = if (name_len < 24) 24 - name_len else 1;
         writer.writeAll(spaces[0..pad]) catch return;
 
@@ -465,14 +423,14 @@ fn printFields(comptime T: type, writer: anytype) void {
             writer.writeAll(h) catch return;
         }
 
-        if (attrs.defaultValue(FieldType)) |def| {
-            if (FieldType == bool) {
+        if (comptime options.leafDefault(T, leaf)) |def| {
+            if (FieldType == bool or options.isCustomScalar(FieldType, Hooks)) {
                 // skip
             } else if (FieldType == []const u8) {
                 writer.print(" (default: {s})", .{def}) catch return;
             } else if (@typeInfo(FieldType) == .optional) {
                 // skip
-            } else if (@typeInfo(FieldType) == .int) {
+            } else if (@typeInfo(FieldType) == .int or @typeInfo(FieldType) == .float) {
                 writer.print(" (default: {d})", .{def}) catch return;
             } else if (@typeInfo(FieldType) == .@"enum") {
                 writer.print(" (default: {s})", .{@tagName(def)}) catch return;
@@ -1323,4 +1281,243 @@ test "combined short flags GNU-style" {
         try std.testing.expect(opts.verbose);
         try std.testing.expect(!opts.debug);
     }
+}
+
+test "nested structs become prefixed options" {
+    const Thermal = struct {
+        bitrate: u32 = 2000,
+        orient: enum { none, rot180 } = .none,
+        enabled: bool = false,
+
+        pub const meta = .{
+            .bitrate = .{ .short = 'b', .help = "Thermal bitrate" },
+        };
+    };
+    const Stream = struct {
+        thermal: Thermal = .{},
+        day_fps: u32 = 30,
+    };
+    const Opts = struct {
+        stream: Stream = .{},
+        verbose: bool = false,
+    };
+
+    var opts = Opts{};
+    try parseNoPositionals(Opts, &opts, &.{ "--stream-thermal-bitrate", "4000", "--stream-thermal-orient=rot180", "--stream-thermal-enabled", "--stream-day-fps", "60" });
+    try std.testing.expectEqual(@as(u32, 4000), opts.stream.thermal.bitrate);
+    try std.testing.expectEqual(.rot180, opts.stream.thermal.orient);
+    try std.testing.expect(opts.stream.thermal.enabled);
+    try std.testing.expectEqual(@as(u32, 60), opts.stream.day_fps);
+
+    try parseNoPositionals(Opts, &opts, &.{ "-b", "1", "--no-stream-thermal-enabled" });
+    try std.testing.expectEqual(@as(u32, 1), opts.stream.thermal.bitrate);
+    try std.testing.expect(!opts.stream.thermal.enabled);
+
+    try std.testing.expectError(errors.ParseError.UnknownOption, parseNoPositionals(Opts, &opts, &.{ "--stream", "x" }));
+    try std.testing.expectError(errors.ParseError.UnknownOption, parseNoPositionals(Opts, &opts, &.{ "--thermal-bitrate", "1" }));
+}
+
+test "float options" {
+    const Rs = struct {
+        readout_ms: f32 = 16.7,
+        yaw_sign: f64 = 1.0,
+    };
+    const Opts = struct {
+        rs: Rs = .{},
+        tele_optical_scale: f32 = 1.0,
+        gain: ?f32 = null,
+    };
+
+    var opts = Opts{};
+    try parseNoPositionals(Opts, &opts, &.{ "--rs-readout-ms", "8.5", "--rs-yaw-sign", "-1", "--tele-optical-scale=2.25", "--gain", "3e-1" });
+    try std.testing.expectEqual(@as(f32, 8.5), opts.rs.readout_ms);
+    try std.testing.expectEqual(@as(f64, -1), opts.rs.yaw_sign);
+    try std.testing.expectEqual(@as(f32, 2.25), opts.tele_optical_scale);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.3), opts.gain.?, 1e-6);
+    try std.testing.expectError(errors.ParseError.InvalidValue, parseNoPositionals(Opts, &opts, &.{ "--tele-optical-scale", "big" }));
+}
+
+test "enum values accept kebab spelling" {
+    const Opts = struct { mode: enum { low_power, high } = .high };
+
+    var opts = Opts{};
+    try parseNoPositionals(Opts, &opts, &.{ "--mode", "low-power" });
+    try std.testing.expectEqual(.low_power, opts.mode);
+    try parseNoPositionals(Opts, &opts, &.{ "--mode", "high" });
+    try parseNoPositionals(Opts, &opts, &.{ "--mode", "low_power" });
+    try std.testing.expectEqual(.low_power, opts.mode);
+}
+
+const TestOrientation = enum { none, rot90, rot270 };
+const TestEndpoint = struct { host: []const u8, port: u16 };
+
+const TestHooks = struct {
+    pub fn isScalar(comptime T: type) bool {
+        return T == TestEndpoint;
+    }
+
+    pub fn decodeScalar(comptime T: type, text: []const u8) error{BadValue}!?T {
+        if (T == TestEndpoint) {
+            const colon = std.mem.lastIndexOfScalar(u8, text, ':') orelse return error.BadValue;
+            const port = std.fmt.parseInt(u16, text[colon + 1 ..], 10) catch return error.BadValue;
+            return .{ .host = text[0..colon], .port = port };
+        }
+        if (T == TestOrientation) {
+            if (std.mem.eql(u8, text, "90") or std.mem.eql(u8, text, "cw90")) return .rot90;
+            if (std.mem.eql(u8, text, "270")) return .rot270;
+            return null; // fall back to tag names
+        }
+        return null;
+    }
+};
+
+test "custom scalar hooks" {
+    const Tracker = struct {
+        dest: ?TestEndpoint = null,
+        orient: TestOrientation = .none,
+    };
+    const Opts = struct {
+        metadata_dest: TestEndpoint = .{ .host = "10.0.44.90", .port = 5603 },
+        tracker: Tracker = .{},
+        peers: Multi(TestEndpoint, 2) = .{},
+        port: u16 = 0,
+    };
+
+    var opts = Opts{};
+    try parseWithNoPositionals(Opts, TestHooks, &opts, &.{
+        "--metadata-dest",  "1.2.3.4:99",
+        "--tracker-dest",   "5.6.7.8:1",
+        "--tracker-orient", "cw90",
+        "--peers",          "a:1",
+        "--peers=b:2",      "--port",
+        "0x10",
+    });
+    try std.testing.expectEqualStrings("1.2.3.4", opts.metadata_dest.host);
+    try std.testing.expectEqual(@as(u16, 99), opts.metadata_dest.port);
+    try std.testing.expectEqual(@as(u16, 1), opts.tracker.dest.?.port);
+    try std.testing.expectEqual(TestOrientation.rot90, opts.tracker.orient);
+    try std.testing.expectEqual(@as(usize, 2), opts.peers.len);
+    try std.testing.expectEqualStrings("b", opts.peers.constSlice()[1].host);
+    try std.testing.expectEqual(@as(u16, 16), opts.port);
+
+    try parseWithNoPositionals(Opts, TestHooks, &opts, &.{ "--tracker-orient", "rot270", "--no-tracker-dest" });
+    try std.testing.expectEqual(TestOrientation.rot270, opts.tracker.orient);
+    try std.testing.expectEqual(@as(?TestEndpoint, null), opts.tracker.dest);
+
+    try std.testing.expectError(errors.ParseError.InvalidValue, parseWithNoPositionals(Opts, TestHooks, &opts, &.{ "--metadata-dest", "nope" }));
+    try std.testing.expectError(errors.ParseError.InvalidValue, parseWithNoPositionals(Opts, TestHooks, &opts, &.{ "--tracker-orient", "sideways" }));
+
+    // The same value rules are available outside argv parsing.
+    try std.testing.expectEqual(TestOrientation.rot270, try parseValue(TestOrientation, TestHooks, "270"));
+    try std.testing.expectEqual(@as(u16, 7), (try parseValue(TestEndpoint, TestHooks, "h:7")).port);
+}
+
+test "meta parse wins over hooks" {
+    const Opts = struct {
+        orient: TestOrientation = .none,
+
+        pub const meta = .{
+            .orient = .{ .parse = struct {
+                fn p(_: []const u8) TestOrientation {
+                    return .rot270;
+                }
+            }.p },
+        };
+    };
+
+    var opts = Opts{};
+    try parseWithNoPositionals(Opts, TestHooks, &opts, &.{ "--orient", "90" });
+    try std.testing.expectEqual(TestOrientation.rot270, opts.orient);
+}
+
+test "printUsage flattens nested options with effective defaults" {
+    const Rs = struct {
+        readout_ms: f32 = 16.7,
+        bands: bool = false,
+
+        pub const meta = .{ .readout_ms = .{ .help = "Sensor readout" } };
+    };
+    const Opts = struct {
+        rs: Rs = .{ .readout_ms = 8.5 },
+        dest: TestEndpoint = .{ .host = "h", .port = 1 },
+        count: u16,
+    };
+
+    var buf: [2048]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&buf);
+    printUsageWith(Opts, TestHooks, &writer);
+    const output = writer.buffered();
+
+    try std.testing.expect(std.mem.indexOf(u8, output, "--rs-readout-ms <f32>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, output, "Sensor readout (default: 8.5)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, output, "--rs-bands ") != null);
+    try std.testing.expect(std.mem.indexOf(u8, output, "--dest <TestEndpoint>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, output, "--count <u16>") != null);
+}
+
+test "CommandParser supports nested options and hooks" {
+    const Net = struct { dest: ?TestEndpoint = null };
+    const Global = struct { net: Net = .{} };
+    const Run = struct {
+        scale: f32 = 1,
+        pub const meta = .{ .scale = .{ .short = 's' } };
+    };
+    const Cli = CommandParser(.{
+        .global = Global,
+        .hooks = TestHooks,
+        .commands = .{ .run = Run },
+    });
+
+    var positionals: [4][]const u8 = undefined;
+    const parsed = try Cli.parse(&.{ "--net-dest", "h:5", "run", "-s", "0.5" }, &positionals);
+    try std.testing.expectEqual(@as(u16, 5), parsed.global.net.dest.?.port);
+    try std.testing.expectEqual(@as(f32, 0.5), parsed.command.run.scale);
+
+    var buf: [1024]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&buf);
+    Cli.printUsage(&writer);
+    try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "--net-dest <TestEndpoint>") != null);
+}
+
+test "overlong option names do not match truncated names" {
+    const Opts = struct { a: bool = false };
+    var opts = Opts{};
+    const long = "--" ++ @as([scanner.max_name_len + 1]u8, @splat('a'));
+    try std.testing.expectError(errors.ParseError.UnknownOption, parseNoPositionals(Opts, &opts, &.{long}));
+}
+
+fn parseWithNoPositionals(comptime T: type, comptime Hooks: type, opts: *T, args: []const []const u8) errors.ParseError!void {
+    var positionals: [0][]const u8 = .{};
+    _ = try parseWith(T, Hooks, opts, args, &positionals);
+}
+
+test "meta parse returning error union of optional keeps null in optional field" {
+    const Opts = struct {
+        level: ?u8 = 3,
+
+        pub const meta = .{
+            .level = .{ .parse = struct {
+                fn p(val: []const u8) error{Bad}!?u8 {
+                    if (std.mem.eql(u8, val, "none")) return null;
+                    return std.fmt.parseInt(u8, val, 10) catch error.Bad;
+                }
+            }.p },
+        };
+    };
+
+    var opts = Opts{};
+    try parseNoPositionals(Opts, &opts, &.{ "--level", "none" });
+    try std.testing.expectEqual(@as(?u8, null), opts.level);
+    try std.testing.expectError(errors.ParseError.InvalidValue, parseNoPositionals(Opts, &opts, &.{ "--level", "x" }));
+}
+
+test "exact enum tag wins over kebab match" {
+    const E = enum { a_b, @"a-b" };
+    const Opts = struct { e: E = .a_b };
+
+    var opts = Opts{};
+    try parseNoPositionals(Opts, &opts, &.{ "--e", "a-b" });
+    try std.testing.expectEqual(E.@"a-b", opts.e);
+    try parseNoPositionals(Opts, &opts, &.{ "--e", "a_b" });
+    try std.testing.expectEqual(E.a_b, opts.e);
 }
