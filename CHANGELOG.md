@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.3.0 - 2026-12-02
 
 - Added nested option structs: section fields become prefixed options (`--stream-thermal-bitrate`).
 - Added float options.
