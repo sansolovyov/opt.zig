@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.4.1 - 2026-12-10
+
+- Added `CommandParser.parseInto` to initialize `Result` and `Command` variants in place without copying large command unions, plus `Diagnostics.reset`.
+- `CommandParser` spec `.name` and `.desc` now fall back to `Global.about.name` and `Global.about.desc`, and branch `.options` is optional (defaults to an empty struct).
+- Tightened comptime validation: unknown keys in `about`, `Hooks`, `CommandParser` specs, or command branches, and invalid or colliding sibling command names are now compile errors.
+- Empty `[]const u8` defaults are no longer shown as `(default: )` in help output.
+- Reduced compile-time overhead, binary size, and stack usage by splitting per-scope lookup tables, deduplicating the `Global options` help section in `.rodata`, removing quadratic comptime allocations, and shrinking scanner payloads.
+
 ## v0.4.0 - 2026-12-10
 
 - Added `.skip = true` in `meta` to exclude individual fields or nested structs (including unsupported types such as arrays or internal state), and `pub const meta_only = true;` for opt-in option structs.
