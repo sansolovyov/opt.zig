@@ -62,13 +62,9 @@ pub const CommandHelp = struct {
 pub fn commandHelp(comptime spec: anytype, comptime Hooks: type, comptime path: []const []const u8) CommandHelp {
     comptime {
         @setEvalBranchQuota(100_000);
-        const node = walk(spec.commands, path, 1, .{
-            .scopes = &.{spec.global},
-            .depths = &.{0},
+        const node = walk(spec.commands, path, .{
             .desc = if (@hasField(@TypeOf(spec), "desc")) spec.desc else null,
         });
-        const scopes = node.scopes;
-        const depths = node.depths;
 
         var local: []const u8 = "";
         if (@hasField(@TypeOf(spec), "name")) {
@@ -80,16 +76,15 @@ pub fn commandHelp(comptime spec: anytype, comptime Hooks: type, comptime path: 
         }
 
         // One width for all option tables so their help columns line up.
-        var width: usize = optionWidth(&.{help_entry});
-        for (scopes) |S| width = @max(width, optionWidth(optionEntries(S, Hooks)));
+        const local_entries: []const Entry = if (node.opts) |Opts| optionEntries(Opts, Hooks) else &.{};
+        const width = @max(
+            optionWidth(&.{help_entry}),
+            @max(optionWidth(optionEntries(spec.global, Hooks)), optionWidth(local_entries)),
+        );
 
         // The command's own options first; global options (and help) live in `.global`.
-        var i = scopes.len;
-        while (i > 1) {
-            i -= 1;
-            const entries = optionEntries(scopes[i], Hooks);
-            if (entries.len == 0) continue;
-            local = local ++ scopeLabel(path, depths[i]) ++ ":\n" ++ table(entries, width) ++ "\n";
+        if (local_entries.len > 0) {
+            local = local ++ "Options:\n" ++ table(local_entries, width) ++ "\n";
         }
         return .{
             .local = local,
@@ -133,15 +128,14 @@ fn globalSection(comptime Global: type, comptime Hooks: type, comptime width: us
 
 /// What help needs to know about a node of the command tree.
 const Node = struct {
-    /// Option structs visible at the node, and the path depth each comes from.
-    scopes: []const type,
-    depths: []const usize,
-    desc: ?[]const u8,
+    /// The command's own option struct, or null at the root.
+    opts: ?type = null,
+    desc: ?[]const u8 = null,
     /// Subcommand entries; null for a leaf command.
     commands: ?[]const Entry = null,
 };
 
-fn walk(comptime commands: anytype, comptime path: []const []const u8, comptime depth: usize, comptime here: Node) Node {
+fn walk(comptime commands: anytype, comptime path: []const []const u8, comptime here: Node) Node {
     if (path.len == 0) {
         var node = here;
         const names = parser.commandNames(commands);
@@ -157,29 +151,11 @@ fn walk(comptime commands: anytype, comptime path: []const []const u8, comptime 
     const child = @field(commands, path[0]);
     const Opts = parser.NodeOptions(child);
     const next = Node{
-        .scopes = parser.childScopes(here.scopes, Opts),
-        .depths = parser.pick(usize, here.depths ++ &[_]usize{depth}, parser.visibleAfter(here.scopes.len)),
+        .opts = Opts,
         .desc = aboutDesc(Opts),
     };
-    if (parser.isBranch(child)) return walk(child.commands, path[1..], depth + 1, next);
+    if (parser.isBranch(child)) return walk(child.commands, path[1..], next);
     return next;
-}
-
-fn scopeLabel(comptime path: []const []const u8, comptime depth: usize) []const u8 {
-    if (depth == 0) return "Global options";
-    if (depth == path.len) return "Options";
-    var total: usize = "options".len;
-    for (path[0..depth]) |segment| total += segment.len + 1;
-    var buf: [total]u8 = @splat(' ');
-    var pos: usize = 0;
-    for (path[0..depth]) |segment| {
-        const seg = options.kebab(segment);
-        @memcpy(buf[pos..][0..seg.len], seg);
-        pos += seg.len + 1;
-    }
-    @memcpy(buf[pos..][0.."options".len], "options");
-    const final = buf;
-    return &final;
 }
 
 fn aboutDesc(comptime T: type) ?[]const u8 {

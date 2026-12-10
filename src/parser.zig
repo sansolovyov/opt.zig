@@ -41,48 +41,22 @@ fn Payload(comptime node: anytype) type {
     };
 }
 
-/// Indices into `parent scopes ++ .{command options}` visible inside a command: the
-/// global options and the command's own. This is the one definition of visibility;
-/// parsing, validation, and help all derive from it.
-pub fn visibleAfter(comptime depth: usize) []const usize {
-    return &.{ 0, depth };
+/// Validate every set of options visible together (global alone at the root, and global
+/// paired with each command's own options), and the tree depth.
+pub fn validateTree(comptime Hooks: type, comptime Global: type, comptime commands: anytype) void {
+    options.View(Hooks, &.{Global}).validate();
+    validateCommands(Hooks, Global, commands, 0);
 }
 
-pub fn childScopes(comptime scopes: []const type, comptime Child: type) []const type {
-    return pick(type, scopes ++ &[_]type{Child}, visibleAfter(scopes.len));
-}
-
-/// Select `items` by index; used with `visibleAfter` for scopes and anything parallel to them.
-pub fn pick(comptime E: type, comptime items: []const E, comptime indices: []const usize) []const E {
-    comptime {
-        var out: [indices.len]E = undefined;
-        for (indices, 0..) |src, i| out[i] = items[src];
-        const final = out;
-        return &final;
-    }
-}
-
-fn childPtrs(comptime scopes: []const type, comptime Child: type, ptrs: options.Ptrs(scopes), child: *Child) options.Ptrs(childScopes(scopes, Child)) {
-    var out: options.Ptrs(childScopes(scopes, Child)) = undefined;
-    inline for (comptime visibleAfter(scopes.len), 0..) |src, i| {
-        out[i] = if (src == scopes.len) child else ptrs[src];
-    }
-    return out;
-}
-
-/// Validate every set of options visible together, and the tree depth.
-pub fn validateTree(comptime Hooks: type, comptime scopes: []const type, comptime commands: anytype, comptime depth: usize) void {
-    options.View(Hooks, scopes).validate();
+fn validateCommands(comptime Hooks: type, comptime Global: type, comptime commands: anytype, comptime depth: usize) void {
     if (commandNames(commands).len > 0 and depth >= Diagnostics.max_command_depth) {
         @compileError("command tree deeper than " ++ std.fmt.comptimePrint("{d}", .{Diagnostics.max_command_depth}));
     }
     inline for (commandNames(commands)) |name| {
         const node = @field(commands, name);
-        const child = childScopes(scopes, NodeOptions(node));
+        options.View(Hooks, &.{ Global, NodeOptions(node) }).validate();
         if (comptime isBranch(node)) {
-            validateTree(Hooks, child, node.commands, depth + 1);
-        } else {
-            options.View(Hooks, child).validate();
+            validateCommands(Hooks, Global, node.commands, depth + 1);
         }
     }
 }
@@ -165,7 +139,7 @@ pub fn parseLevel(
                 if (options.matchSpelling(comptime options.isStrictKebab(Hooks), comptime options.kebab(name), p.value)) {
                     if (diag) |d| d.pushCommand(p.value);
                     out_command.* = @unionInit(Union, name, undefined);
-                    try parseCommand(Hooks, scopes, @field(commands, name), ptrs, sc, positionals, diag, &@field(out_command.*, name));
+                    try parseCommand(Hooks, scopes[0], @field(commands, name), ptrs[0], sc, positionals, diag, &@field(out_command.*, name));
                     return .{
                         .name = p.value,
                         .index = p.index,
@@ -181,23 +155,22 @@ pub fn parseLevel(
 
 fn parseCommand(
     comptime Hooks: type,
-    comptime scopes: []const type,
+    comptime Global: type,
     comptime node: anytype,
-    ptrs: options.Ptrs(scopes),
+    global: *Global,
     sc: *scanner.ArgScanner,
     positionals: *Positionals,
     diag: ?*Diagnostics,
     out: *Payload(node),
 ) ParseError!void {
     const Opts = NodeOptions(node);
+    const scopes: []const type = &.{ Global, Opts };
     if (comptime !isBranch(node)) {
         out.* = .{};
-        const child = childPtrs(scopes, Opts, ptrs, out);
-        return parseLevel(Hooks, childScopes(scopes, Opts), .{}, child, sc, positionals, diag, {});
+        return parseLevel(Hooks, scopes, .{}, .{ global, out }, sc, positionals, diag, {});
     }
     out.options = .{};
-    const child = childPtrs(scopes, Opts, ptrs, &out.options);
-    const found = try parseLevel(Hooks, childScopes(scopes, Opts), node.commands, child, sc, positionals, diag, &out.command);
+    const found = try parseLevel(Hooks, scopes, node.commands, .{ global, &out.options }, sc, positionals, diag, &out.command);
     out.command_name = found.name;
     out.command_index = found.index;
 }

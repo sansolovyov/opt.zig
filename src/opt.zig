@@ -127,7 +127,7 @@ pub fn printUsageScopesWith(comptime scopes: []const type, comptime Hooks: type,
 /// An options struct may declare `pub const about = .{ .desc = "..." }` for help.
 pub fn CommandParser(comptime spec: anytype) type {
     const Hooks = if (@hasField(@TypeOf(spec), "hooks")) spec.hooks else NoHooks;
-    comptime parser.validateTree(Hooks, &.{spec.global}, spec.commands, 0);
+    comptime parser.validateTree(Hooks, spec.global, spec.commands);
 
     return struct {
         pub const Global = spec.global;
