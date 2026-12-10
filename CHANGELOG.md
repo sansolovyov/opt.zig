@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.4.0 - 2026-12-10
+
+- Added `.skip = true` in `meta` to exclude individual fields or nested structs (including unsupported types such as arrays or internal state), and `pub const meta_only = true;` for opt-in option structs.
+- Added `.name` in `meta` to rename long options (and their `--no-*` negations) or rename/flatten nested option struct prefixes (`.name = ""`).
+- Added `parseScopes`, `parseScopesWith`, `printUsageScopes`, `printUsageScopesWith`, and `Ptrs` to parse and render help across multiple option structs together.
+- Added optional `strict_kebab = true` on `Hooks` to require `-` (reject `_`) in long options, `--no-*` negations, and command names.
+
 ## v0.3.0 - 2026-12-02
 
 - Added nested option structs: section fields become prefixed options (`--stream-thermal-bitrate`).
