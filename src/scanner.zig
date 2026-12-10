@@ -6,10 +6,20 @@ pub const ValueMode = enum { none, required, optional_inline };
 pub const Match = union(enum) {
     help,
     option: struct {
+        scope: usize = 0,
         id: usize,
         negated: bool = false,
         mode: ValueMode,
     },
+};
+
+/// Stateless option spelling resolver passed to `ArgScanner.next`.
+///
+///   resolveLong(text: []const u8) ?Match   // name as typed, without `--`
+///   resolveShort(c: u8) ?Match
+pub const Resolver = struct {
+    resolveLong: *const fn (text: []const u8) ?Match,
+    resolveShort: *const fn (c: u8) ?Match,
 };
 
 /// An option as typed: a long name without `--` and `=value`, or a short letter.
@@ -35,6 +45,7 @@ pub const Token = union(enum) {
     option: struct {
         index: usize,
         name: OptionName,
+        scope: usize,
         id: usize,
         negated: bool,
         value: ?[]const u8,
@@ -46,10 +57,7 @@ pub const Token = union(enum) {
 };
 
 /// Owns argv syntax: dashes, `=value`, short bundles, `--`, and value consumption.
-/// A resolver decides what each spelling means:
-///
-///   resolveLong(text: []const u8) ?Match   // name as typed, without `--`
-///   resolveShort(c: u8) ?Match
+/// A `Resolver` decides what each spelling means.
 pub const ArgScanner = struct {
     args: []const []const u8,
     i: usize = 0,
@@ -67,7 +75,7 @@ pub const ArgScanner = struct {
         return self.args[self.i];
     }
 
-    pub fn next(self: *ArgScanner, resolver: anytype) ?Token {
+    pub fn next(self: *ArgScanner, resolver: Resolver) ?Token {
         while (self.i < self.args.len) {
             const arg = self.args[self.i];
             const index = self.i;
@@ -98,7 +106,7 @@ pub const ArgScanner = struct {
                     .help => return .help,
                     .option => |o| {
                         if (value == null and o.mode == .required) value = self.takeValue();
-                        return .{ .option = .{ .index = index, .name = .{ .long = typed }, .id = o.id, .negated = o.negated, .value = value } };
+                        return .{ .option = .{ .index = index, .name = .{ .long = typed }, .scope = o.scope, .id = o.id, .negated = o.negated, .value = value } };
                     },
                 }
             }
@@ -117,7 +125,7 @@ pub const ArgScanner = struct {
 
     /// One letter of a short bundle such as `-vdn`. A value-taking letter consumes the
     /// rest of the bundle (`-nfoo`) or, when required, the next argument.
-    fn nextShort(self: *ArgScanner, resolver: anytype) Token {
+    fn nextShort(self: *ArgScanner, resolver: Resolver) Token {
         const arg = self.args[self.i];
         const index = self.i;
         const c = arg[self.short_i];
@@ -147,7 +155,7 @@ pub const ArgScanner = struct {
                 value = self.takeValue();
             }
         }
-        return .{ .option = .{ .index = index, .name = .{ .short = c }, .id = o.id, .negated = false, .value = value } };
+        return .{ .option = .{ .index = index, .name = .{ .short = c }, .scope = o.scope, .id = o.id, .negated = false, .value = value } };
     }
 
     fn endBundle(self: *ArgScanner) void {

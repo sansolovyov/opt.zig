@@ -166,7 +166,7 @@ pub fn CommandParser(comptime spec: anytype) type {
         fn printNode(comptime commands: anytype, comptime prefix: []const []const u8, path: []const []const u8, w: *std.Io.Writer) PrintError!void {
             if (path.len == 0) return w.writeAll(comptime usage.commandHelp(spec, Hooks, prefix));
             inline for (comptime parser.commandNames(commands)) |name| {
-                if (options.matchSpelling(Hooks, name, path[0])) {
+                if (options.matchSpelling(comptime options.isStrictKebab(Hooks), comptime options.kebab(name), path[0])) {
                     const node = @field(commands, name);
                     const here = prefix ++ &[_][]const u8{name};
                     if (comptime parser.isBranch(node)) return printNode(node.commands, here, path[1..], w);
@@ -1868,4 +1868,59 @@ test "Hooks.strict_kebab rejects underscore option and command spellings" {
     var writer = std.Io.Writer.fixed(&buf);
     try Cli.printUsage(&.{"dry-run"}, &writer);
     try std.testing.expectError(error.UnknownCommand, Cli.printUsage(&.{"dry_run"}, &writer));
+}
+
+test "Scope lookup table is runtime data and shared across views" {
+    const Global = struct {
+        dry_run: bool = false,
+        port: u16 = 8080,
+        pub const meta = .{ .dry_run = .{ .short = 'n' } };
+    };
+    const Sub = struct {
+        target_name: []const u8 = "",
+        pub const meta = .{ .target_name = .{ .short = 't' } };
+    };
+
+    const G = options.Scope(NoHooks, Global);
+    const entries: []const options.LookupEntry = &G.lookup;
+    try std.testing.expectEqual(@as(usize, 2), entries.len);
+    try std.testing.expectEqualStrings("dry-run", entries[0].name);
+    try std.testing.expectEqual(@as(?u8, 'n'), entries[0].short);
+    try std.testing.expect(entries[0].negatable);
+    try std.testing.expectEqualStrings("port", entries[1].name);
+    try std.testing.expect(!entries[1].negatable);
+
+    // Views resolve into (scope, local_id) pairs and expose a concrete scanner.Resolver.
+    const V = options.View(NoHooks, &.{ Global, Sub });
+    const resolver: scanner.Resolver = V.resolver;
+    const m_global = resolver.resolveLong("port").?;
+    try std.testing.expectEqual(@as(usize, 0), m_global.option.scope);
+    try std.testing.expectEqual(@as(usize, 1), m_global.option.id);
+    const m_sub = resolver.resolveLong("target_name").?;
+    try std.testing.expectEqual(@as(usize, 1), m_sub.option.scope);
+    try std.testing.expectEqual(@as(usize, 0), m_sub.option.id);
+    const m_short = resolver.resolveShort('t').?;
+    try std.testing.expectEqual(@as(usize, 1), m_short.option.scope);
+    try std.testing.expectEqual(@as(usize, 0), m_short.option.id);
+
+    // Runtime spelling matching works with non-comptime slices.
+    var canonical_buf = "dry-run".*;
+    const canonical: []const u8 = &canonical_buf;
+    try std.testing.expect(options.spellingMatches(canonical, "dry-run"));
+    try std.testing.expect(options.spellingMatches(canonical, "dry_run"));
+    try std.testing.expect(!options.spellingMatches(canonical, "dry--un"));
+    try std.testing.expect(options.matchSpelling(true, canonical, "dry-run"));
+    try std.testing.expect(!options.matchSpelling(true, canonical, "dry_run"));
+}
+
+test "hyphenated enum tag accepts underscore spelling" {
+    const Mode = enum { @"high-speed", normal };
+    const Opts = struct { mode: Mode = .normal };
+
+    var opts = Opts{};
+    try parseNoPositionals(Opts, &opts, &.{ "--mode", "high_speed" });
+    try std.testing.expectEqual(Mode.@"high-speed", opts.mode);
+    try parseNoPositionals(Opts, &opts, &.{ "--mode", "normal" });
+    try std.testing.expectEqual(Mode.normal, opts.mode);
+    try std.testing.expectError(error.InvalidValue, parseNoPositionals(Opts, &opts, &.{ "--mode", "unknown" }));
 }

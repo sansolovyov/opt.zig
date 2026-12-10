@@ -50,8 +50,6 @@ pub const Spec = struct {
     /// Struct type that declares the field (and its `meta`).
     Owner: type,
     field: []const u8,
-    /// Index of the option struct within a `View`.
-    scope: usize = 0,
 
     pub fn Field(comptime self: Spec) type {
         return @FieldType(self.Owner, self.field);
@@ -61,6 +59,15 @@ pub const Spec = struct {
     pub fn displayName(comptime self: Spec) []const u8 {
         return "--" ++ kebab(self.name);
     }
+};
+
+/// Runtime-only option lookup metadata stored in `.rodata` per scope.
+pub const LookupEntry = struct {
+    /// Kebab-normalized long name (no `_`), e.g. "stream-thermal-bitrate".
+    name: []const u8,
+    short: ?u8,
+    mode: scanner.ValueMode,
+    negatable: bool,
 };
 
 pub fn specs(comptime T: type, comptime Hooks: type) []const Spec {
@@ -200,7 +207,7 @@ fn makeSpec(comptime Owner: type, comptime Hooks: type, comptime name: []const u
     }
 
     const short: ?u8 = if (hasMeta(Owner, field, "short")) metaValue(Owner, field, "short") else null;
-    if (spellingMatches("help", name)) @compileError("--help is reserved for help: " ++ @typeName(Owner) ++ "." ++ field);
+    if (std.mem.eql(u8, "help", name)) @compileError("--help is reserved for help: " ++ @typeName(Owner) ++ "." ++ field);
     if (short != null and short.? == 'h') @compileError("-h is reserved for help: " ++ display);
 
     return .{
@@ -257,17 +264,18 @@ fn metaValue(comptime Owner: type, comptime field: []const u8, comptime key: []c
     return @field(@field(Owner.meta, field), key);
 }
 
-/// Match an option or command spelling against `text`, honoring `Hooks.strict_kebab`.
-pub fn matchSpelling(comptime Hooks: type, comptime ident: []const u8, text: []const u8) bool {
-    if (comptime isStrictKebab(Hooks)) return std.mem.eql(u8, comptime kebab(ident), text);
-    return spellingMatches(ident, text);
+/// Match a kebab-normalized spelling (no `_`) against `text`, honoring `strict_kebab`.
+pub fn matchSpelling(strict_kebab: bool, canonical: []const u8, text: []const u8) bool {
+    if (strict_kebab) return std.mem.eql(u8, canonical, text);
+    return spellingMatches(canonical, text);
 }
 
-/// `-` and `_` are interchangeable, so `dry-run` and `dry_run` both match `dry_run`.
-pub fn spellingMatches(comptime ident: []const u8, text: []const u8) bool {
-    if (ident.len != text.len) return false;
-    for (ident, text) |a, b| {
-        if (a != b and !(isSeparator(a) and isSeparator(b))) return false;
+/// Match a kebab-normalized spelling (no `_`) against `text`: `-` in `canonical` also
+/// matches `_` in `text`, so `dry-run` and `dry_run` both match `dry-run`.
+pub fn spellingMatches(canonical: []const u8, text: []const u8) bool {
+    if (canonical.len != text.len) return false;
+    for (canonical, text) |a, b| {
+        if (a != b and !(a == '-' and b == '_')) return false;
     }
     return true;
 }
@@ -286,7 +294,93 @@ pub fn kebab(comptime name: []const u8) []const u8 {
 }
 
 // ---------------------------------------------------------------------------
-// Views: the option structs visible at one point of a parse
+// Scopes and Views: one compiled lookup table + bind function per option struct,
+// composed into a thin View over the scopes visible at one point of a parse.
+
+/// One option struct compiled into a `.rodata` lookup table and a single `bind` function.
+/// Shared across every `View` that includes `S` (e.g. `Global` across all subcommands).
+pub fn Scope(comptime Hooks: type, comptime S: type) type {
+    return struct {
+        pub const all_specs: []const Spec = validateScope(specs(S, Hooks));
+        pub const lookup: [all_specs.len]LookupEntry = buildLookup();
+
+        fn buildLookup() [all_specs.len]LookupEntry {
+            comptime {
+                var out: [all_specs.len]LookupEntry = undefined;
+                for (all_specs, 0..) |s, i| {
+                    out[i] = .{
+                        .name = kebab(s.name),
+                        .short = s.short,
+                        .mode = s.mode,
+                        .negatable = s.negatable,
+                    };
+                }
+                return out;
+            }
+        }
+
+        pub fn bind(ptr: *S, local_id: usize, negated: bool, value: ?[]const u8) ParseError!void {
+            if (comptime all_specs.len == 0) unreachable;
+            switch (local_id) {
+                inline 0...all_specs.len - 1 => |i| {
+                    const s = all_specs[i];
+                    const field_ptr = fieldPtr(s, ptr);
+                    if (comptime s.negatable) {
+                        if (negated) return bindNegated(s, field_ptr, value);
+                    }
+                    return bindValue(Hooks, s, field_ptr, value);
+                },
+                else => unreachable,
+            }
+        }
+    };
+}
+
+fn validateScope(comptime list: []const Spec) []const Spec {
+    comptime {
+        @setEvalBranchQuota(1_000_000);
+        for (list, 0..) |a, i| {
+            for (list[i + 1 ..]) |b| validatePair(a, b);
+        }
+        return list;
+    }
+}
+
+noinline fn resolveLongTables(tables: []const []const LookupEntry, strict_kebab: bool, text: []const u8) ?scanner.Match {
+    if (std.mem.eql(u8, "help", text)) return .help;
+    for (tables, 0..) |entries, scope_idx| {
+        for (entries, 0..) |entry, local_id| {
+            if (matchSpelling(strict_kebab, entry.name, text)) {
+                return .{ .option = .{ .scope = scope_idx, .id = local_id, .mode = entry.mode } };
+            }
+        }
+    }
+    // A full name always wins; `no-x` is a negation only when nothing is named `no_x`.
+    const neg_sep = text.len > 3 and (if (strict_kebab) text[2] == '-' else isSeparator(text[2]));
+    if (neg_sep and text[0] == 'n' and text[1] == 'o') {
+        const rest = text[3..];
+        for (tables, 0..) |entries, scope_idx| {
+            for (entries, 0..) |entry, local_id| {
+                if (entry.negatable and matchSpelling(strict_kebab, entry.name, rest)) {
+                    return .{ .option = .{ .scope = scope_idx, .id = local_id, .negated = true, .mode = .none } };
+                }
+            }
+        }
+    }
+    return null;
+}
+
+noinline fn resolveShortTables(tables: []const []const LookupEntry, c: u8) ?scanner.Match {
+    if (c == 'h') return .help;
+    for (tables, 0..) |entries, scope_idx| {
+        for (entries, 0..) |entry, local_id| {
+            if (entry.short) |short| {
+                if (short == c) return .{ .option = .{ .scope = scope_idx, .id = local_id, .mode = entry.mode } };
+            }
+        }
+    }
+    return null;
+}
 
 /// Tuple of pointers to the option structs of a view.
 pub fn Ptrs(comptime scopes: []const type) type {
@@ -297,65 +391,55 @@ pub fn Ptrs(comptime scopes: []const type) type {
     }
 }
 
-/// The options visible together: resolves spellings to spec ids and binds values by id.
-/// Building the view validates that every spelling in it is unambiguous.
+/// The options visible together: validates ambiguity across scopes, iterates each
+/// scope's `.rodata` lookup table, and dispatches `bind` by `(scope_idx, local_id)`.
 pub fn View(comptime Hooks: type, comptime scopes: []const type) type {
     return struct {
-        pub const all: []const Spec = collectView();
+        const tables: [scopes.len][]const LookupEntry = buildTables();
 
-        fn collectView() []const Spec {
+        pub const resolver: scanner.Resolver = .{
+            .resolveLong = resolveLong,
+            .resolveShort = resolveShort,
+        };
+
+        pub fn validate() void {
             comptime {
                 @setEvalBranchQuota(1_000_000);
                 _ = isStrictKebab(Hooks);
-                var out: []const Spec = &.{};
-                for (scopes, 0..) |S, scope| {
-                    for (specs(S, Hooks)) |spec| {
-                        var s = spec;
-                        s.scope = scope;
-                        out = out ++ .{s};
+                for (scopes, 0..) |Sa, i| {
+                    const sa = Scope(Hooks, Sa).all_specs;
+                    for (scopes[i + 1 ..]) |Sb| {
+                        const sb = Scope(Hooks, Sb).all_specs;
+                        for (sa) |a| {
+                            for (sb) |b| validatePair(a, b);
+                        }
                     }
                 }
-                for (out, 0..) |a, i| {
-                    for (out[i + 1 ..]) |b| validatePair(a, b);
-                }
+            }
+        }
+
+        fn buildTables() [scopes.len][]const LookupEntry {
+            comptime {
+                validate();
+                var out: [scopes.len][]const LookupEntry = undefined;
+                for (scopes, 0..) |S, i| out[i] = &Scope(Hooks, S).lookup;
                 return out;
             }
         }
 
-        pub fn resolveLong(_: @This(), text: []const u8) ?scanner.Match {
-            if (spellingMatches("help", text)) return .help;
-            inline for (all, 0..) |s, id| {
-                if (matchSpelling(Hooks, s.name, text)) return .{ .option = .{ .id = id, .mode = s.mode } };
-            }
-            // A full name always wins; `no-x` is a negation only when nothing is named `no_x`.
-            const neg_sep = if (comptime isStrictKebab(Hooks)) text.len > 3 and text[2] == '-' else text.len > 3 and isSeparator(text[2]);
-            if (neg_sep and text[0] == 'n' and text[1] == 'o') {
-                inline for (all, 0..) |s, id| {
-                    if (comptime s.negatable) {
-                        if (matchSpelling(Hooks, s.name, text[3..])) return .{ .option = .{ .id = id, .negated = true, .mode = .none } };
-                    }
-                }
-            }
-            return null;
+        pub fn resolveLong(text: []const u8) ?scanner.Match {
+            return resolveLongTables(&tables, comptime isStrictKebab(Hooks), text);
         }
 
-        pub fn resolveShort(_: @This(), c: u8) ?scanner.Match {
-            if (c == 'h') return .help;
-            inline for (all, 0..) |s, id| {
-                if (comptime s.short) |short| {
-                    if (short == c) return .{ .option = .{ .id = id, .mode = s.mode } };
-                }
-            }
-            return null;
+        pub fn resolveShort(c: u8) ?scanner.Match {
+            return resolveShortTables(&tables, c);
         }
 
-        pub fn bind(ptrs: Ptrs(scopes), id: usize, negated: bool, value: ?[]const u8) ParseError!void {
-            if (comptime all.len == 0) unreachable;
-            switch (id) {
-                inline 0...all.len - 1 => |i| {
-                    const s = all[i];
-                    const ptr = fieldPtr(s, ptrs[s.scope]);
-                    return if (negated) bindNegated(s, ptr, value) else bindValue(Hooks, s, ptr, value);
+        pub fn bind(ptrs: Ptrs(scopes), scope_idx: usize, local_id: usize, negated: bool, value: ?[]const u8) ParseError!void {
+            if (comptime scopes.len == 0) unreachable;
+            switch (scope_idx) {
+                inline 0...scopes.len - 1 => |i| {
+                    return Scope(Hooks, scopes[i]).bind(ptrs[i], local_id, negated, value);
                 },
                 else => unreachable,
             }
@@ -364,7 +448,7 @@ pub fn View(comptime Hooks: type, comptime scopes: []const type) type {
 }
 
 fn validatePair(comptime a: Spec, comptime b: Spec) void {
-    if (spellingMatches(a.name, b.name)) {
+    if (std.mem.eql(u8, kebab(a.name), kebab(b.name))) {
         @compileError("duplicate option " ++ a.displayName() ++ " in " ++ @typeName(a.Owner) ++ " and " ++ @typeName(b.Owner));
     }
     if (a.short != null and b.short != null and a.short.? == b.short.?) {
@@ -377,7 +461,7 @@ fn validatePair(comptime a: Spec, comptime b: Spec) void {
 
 /// `--no-<b>` would be ambiguous: `a` is spelled `no_<b>` and `b` can be negated.
 fn negates(comptime a: Spec, comptime b: Spec) bool {
-    return b.negatable and spellingMatches("no_" ++ b.name, a.name);
+    return b.negatable and std.mem.eql(u8, "no-" ++ kebab(b.name), kebab(a.name));
 }
 
 fn fieldPtr(comptime s: Spec, root: anytype) *s.Field() {
@@ -493,8 +577,19 @@ pub fn parseValue(comptime T: type, comptime Hooks: type, text: []const u8) Pars
 /// matching kdl.zig's default field-name rule.
 fn parseEnum(comptime T: type, text: []const u8) ?T {
     if (std.meta.stringToEnum(T, text)) |exact| return exact;
-    inline for (@typeInfo(T).@"enum".field_names) |tag| {
-        if (spellingMatches(tag, text)) return @field(T, tag);
+    const Entry = struct { name: []const u8, value: T };
+    const entries = comptime blk: {
+        const names = @typeInfo(T).@"enum".field_names;
+        var out: []const Entry = &.{};
+        for (names) |tag| {
+            if (std.mem.indexOfAny(u8, tag, "_-") != null) {
+                out = out ++ &[_]Entry{.{ .name = kebab(tag), .value = @field(T, tag) }};
+            }
+        }
+        break :blk out;
+    };
+    for (entries) |e| {
+        if (spellingMatches(e.name, text)) return e.value;
     }
     return null;
 }

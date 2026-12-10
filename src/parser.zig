@@ -72,7 +72,7 @@ fn childPtrs(comptime scopes: []const type, comptime Child: type, ptrs: options.
 
 /// Validate every set of options visible together, and the tree depth.
 pub fn validateTree(comptime Hooks: type, comptime scopes: []const type, comptime commands: anytype, comptime depth: usize) void {
-    _ = options.View(Hooks, scopes).all;
+    options.View(Hooks, scopes).validate();
     if (commandNames(commands).len > 0 and depth >= Diagnostics.max_command_depth) {
         @compileError("command tree deeper than " ++ std.fmt.comptimePrint("{d}", .{Diagnostics.max_command_depth}));
     }
@@ -82,7 +82,7 @@ pub fn validateTree(comptime Hooks: type, comptime scopes: []const type, comptim
         if (comptime isBranch(node)) {
             validateTree(Hooks, child, node.commands, depth + 1);
         } else {
-            _ = options.View(Hooks, child).all;
+            options.View(Hooks, child).validate();
         }
     }
 }
@@ -137,16 +137,16 @@ pub fn parseLevel(
     const V = options.View(Hooks, scopes);
     const has_commands = comptime commandNames(commands).len > 0;
 
-    while (sc.next(V{})) |token| switch (token) {
+    while (sc.next(V.resolver)) |token| switch (token) {
         .help => return ParseError.Help,
         .end_options => if (has_commands) return fail(diag, null, null, null, ParseError.MissingCommand),
         .unknown => |u| return fail(diag, u.index, u.name, null, ParseError.UnknownOption),
-        .option => |o| V.bind(ptrs, o.id, o.negated, o.value) catch |e| return fail(diag, o.index, o.name, o.value, e),
+        .option => |o| V.bind(ptrs, o.scope, o.id, o.negated, o.value) catch |e| return fail(diag, o.index, o.name, o.value, e),
         .positional => |p| if (!has_commands) {
             positionals.append(p.value) catch |e| return fail(diag, p.index, null, p.value, e);
         } else {
             inline for (comptime commandNames(commands)) |name| {
-                if (options.matchSpelling(Hooks, name, p.value)) {
+                if (options.matchSpelling(comptime options.isStrictKebab(Hooks), comptime options.kebab(name), p.value)) {
                     if (diag) |d| d.pushCommand(p.value);
                     const command = try parseCommand(Hooks, scopes, @field(commands, name), ptrs, sc, positionals, diag);
                     return .{

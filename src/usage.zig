@@ -18,7 +18,7 @@ const min_option_width = 28;
 pub fn scopesHelp(comptime scopes: []const type, comptime Hooks: type) []const u8 {
     comptime {
         @setEvalBranchQuota(1_000_000);
-        _ = options.View(Hooks, scopes).all;
+        options.View(Hooks, scopes).validate();
         var out: []const u8 = "";
         if (scopes.len > 0 and @hasDecl(scopes[0], "about")) {
             const about = scopes[0].about;
