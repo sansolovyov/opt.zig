@@ -2275,3 +2275,167 @@ test "Hooks allows private helper declarations" {
     try std.testing.expectEqualStrings("ready", opts.tag);
     try std.testing.expectEqualStrings("val", try parseValue([]const u8, HelperHooks, "ok:val"));
 }
+
+test "hash-backed ScopeTable preserves no_* precedence, strict_kebab, and non-ASCII short rejection" {
+    const BigOpts = struct {
+        no_cache: bool = false,
+        no_proxy: []const u8 = "",
+        dry_run: bool = false,
+        color: bool = true,
+        opt_01: u32 = 1,
+        opt_02: u32 = 2,
+        opt_03: u32 = 3,
+        opt_04: u32 = 4,
+        opt_05: u32 = 5,
+        opt_06: u32 = 6,
+        opt_07: u32 = 7,
+        opt_08: u32 = 8,
+        opt_09: u32 = 9,
+        opt_10: ?u32 = 10,
+
+        pub const meta = .{
+            .dry_run = .{ .short = 'n' },
+        };
+    };
+    const StrictHooks = struct {
+        pub const strict_kebab: bool = true;
+    };
+
+    var opts: BigOpts = .{};
+    try parseNoPositionals(BigOpts, &opts, &.{
+        "--no-cache",
+        "--no_proxy=local",
+        "--dry_run",
+        "--no_color",
+        "--opt_09",
+        "99",
+        "--no-opt-10",
+    });
+    try std.testing.expect(opts.no_cache);
+    try std.testing.expectEqualStrings("local", opts.no_proxy);
+    try std.testing.expect(opts.dry_run);
+    try std.testing.expect(!opts.color);
+    try std.testing.expectEqual(@as(u32, 99), opts.opt_09);
+    try std.testing.expectEqual(@as(?u32, null), opts.opt_10);
+
+    // `--no-no-cache` negates `no_cache` in the hash-backed table too.
+    try parseNoPositionals(BigOpts, &opts, &.{"--no-no-cache"});
+    try std.testing.expect(!opts.no_cache);
+
+    // Runtime `Resolver` path agrees with comptime path.
+    const resolver: scanner.Resolver = options.View(NoHooks, &.{BigOpts}).resolver;
+    try std.testing.expect(resolver.resolveLong("help").? == .help);
+    try std.testing.expect(resolver.resolveLong("no-cache").? == .option);
+    try std.testing.expect(resolver.resolveLong("no-no-cache").? == .negated);
+    try std.testing.expectEqual(@as(?scanner.Match, null), resolver.resolveShort(0xff));
+
+    // `strict_kebab` rejects `_` in hash-backed long options and `--no-*` negations.
+    var strict_opts: BigOpts = .{};
+    try parseWithNoPositionals(BigOpts, StrictHooks, &strict_opts, &.{ "--dry-run", "--no-color", "--opt-09=77" });
+    try std.testing.expect(strict_opts.dry_run);
+    try std.testing.expect(!strict_opts.color);
+    try std.testing.expectEqual(@as(u32, 77), strict_opts.opt_09);
+    try std.testing.expectError(error.UnknownOption, parseWithNoPositionals(BigOpts, StrictHooks, &strict_opts, &.{"--dry_run"}));
+    try std.testing.expectError(error.UnknownOption, parseWithNoPositionals(BigOpts, StrictHooks, &strict_opts, &.{"--no_color"}));
+
+    // Non-ASCII short flag is reported cleanly as UnknownOption.
+    var diag: Diagnostics = .{};
+    var pos: [2][]const u8 = undefined;
+    try std.testing.expectError(error.UnknownOption, parse(BigOpts, &opts, &.{"-\xff"}, &pos, &diag));
+    try std.testing.expectEqual(@as(?usize, 0), diag.arg_index);
+    try std.testing.expectEqual(@as(u8, 0xff), diag.option.?.short);
+}
+
+test "double-dash bulk positional drain reports exact overflowing index and value" {
+    const Opts = struct {
+        verbose: bool = false,
+        pub const meta = .{ .verbose = .{ .short = 'v' } };
+    };
+
+    var opts: Opts = .{};
+    var pos: [4][]const u8 = undefined;
+    var diag: Diagnostics = .{};
+
+    const got = try parse(Opts, &opts, &.{ "p0", "-v", "--", "--p1", "-p2", "p3" }, &pos, &diag);
+    try std.testing.expect(opts.verbose);
+    try std.testing.expectEqual(@as(usize, 4), got.len);
+    try std.testing.expectEqualStrings("p0", got[0]);
+    try std.testing.expectEqualStrings("--p1", got[1]);
+    try std.testing.expectEqualStrings("-p2", got[2]);
+    try std.testing.expectEqualStrings("p3", got[3]);
+
+    // Overflow at the 5th positional (index 6 in args: "p0", "-v", "p1", "--", "p2", "p3", "overflow").
+    opts = .{};
+    try std.testing.expectError(
+        error.TooManyPositionals,
+        parse(Opts, &opts, &.{ "p0", "-v", "p1", "--", "p2", "p3", "overflow", "later" }, &pos, &diag),
+    );
+    try std.testing.expectEqual(@as(?usize, 6), diag.arg_index);
+    try std.testing.expectEqualStrings("overflow", diag.value.?);
+}
+
+test "CommandParser hash lookup and Multi default initialization in subcommands" {
+    const StrictHooks = struct {
+        pub const strict_kebab: bool = true;
+    };
+    const Section = struct {
+        presets: Multi([]const u8, 4) = blk: {
+            var m: Multi([]const u8, 4) = .{};
+            m.append("base") catch unreachable;
+            break :blk m;
+        },
+    };
+    const SubOpts = struct {
+        tags: Multi([]const u8, 8) = .{},
+        sec: Section = .{},
+        jobs: u8 = 3,
+    };
+    const Empty = struct {};
+
+    const Cli = CommandParser(.{
+        .global = Empty,
+        .commands = .{
+            .c_01 = Empty,
+            .c_02 = Empty,
+            .c_03 = Empty,
+            .c_04 = Empty,
+            .c_05 = Empty,
+            .c_06 = Empty,
+            .c_07 = Empty,
+            .c_08 = Empty,
+            .run_job = SubOpts,
+        },
+    });
+    const StrictCli = CommandParser(.{
+        .global = Empty,
+        .hooks = StrictHooks,
+        .commands = .{
+            .c_01 = Empty,
+            .c_02 = Empty,
+            .c_03 = Empty,
+            .c_04 = Empty,
+            .c_05 = Empty,
+            .c_06 = Empty,
+            .c_07 = Empty,
+            .c_08 = Empty,
+            .run_job = SubOpts,
+        },
+    });
+
+    var pos: [2][]const u8 = undefined;
+    const r1 = try parseCli(Cli, &.{ "run_job", "--tags", "extra", "--sec-presets", "pro" }, &pos);
+    try std.testing.expectEqual(@as(u8, 3), r1.command.run_job.jobs);
+    try std.testing.expectEqual(@as(usize, 1), r1.command.run_job.tags.constSlice().len);
+    try std.testing.expectEqualStrings("extra", r1.command.run_job.tags.constSlice()[0]);
+    try std.testing.expectEqual(@as(usize, 2), r1.command.run_job.sec.presets.constSlice().len);
+    try std.testing.expectEqualStrings("base", r1.command.run_job.sec.presets.constSlice()[0]);
+    try std.testing.expectEqualStrings("pro", r1.command.run_job.sec.presets.constSlice()[1]);
+
+    const r2 = try parseCli(StrictCli, &.{ "run-job", "--jobs", "9" }, &pos);
+    try std.testing.expectEqual(@as(u8, 9), r2.command.run_job.jobs);
+
+    var g: Empty = .{};
+    var diag: Diagnostics = .{};
+    try std.testing.expectError(error.UnknownCommand, StrictCli.parse(&g, &.{"run_job"}, &pos, &diag));
+    try std.testing.expectEqualStrings("run_job", diag.value.?);
+}

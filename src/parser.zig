@@ -144,13 +144,13 @@ pub const Positionals = struct {
     buf: [][]const u8,
     len: usize = 0,
 
-    fn append(self: *Positionals, value: []const u8) error{TooManyPositionals}!void {
+    inline fn append(self: *Positionals, value: []const u8) error{TooManyPositionals}!void {
         if (self.len >= self.buf.len) return error.TooManyPositionals;
         self.buf[self.len] = value;
         self.len += 1;
     }
 
-    pub fn slice(self: *const Positionals) []const []const u8 {
+    pub inline fn slice(self: *const Positionals) []const []const u8 {
         return self.buf[0..self.len];
     }
 };
@@ -168,7 +168,8 @@ fn LevelResult(comptime commands: anytype) type {
     return if (commandNames(commands).len > 0) Found else void;
 }
 
-fn fail(diag: ?*Diagnostics, index: ?usize, option: ?errors.OptionName, value: ?[]const u8, err: ParseError) ParseError {
+inline fn fail(diag: ?*Diagnostics, index: ?usize, option: ?errors.OptionName, value: ?[]const u8, err: ParseError) ParseError {
+    @branchHint(.cold);
     if (diag) |d| {
         d.arg_index = index;
         d.option = option;
@@ -177,19 +178,66 @@ fn fail(diag: ?*Diagnostics, index: ?usize, option: ?errors.OptionName, value: ?
     return err;
 }
 
-fn failOption(diag: ?*Diagnostics, sc: *const scanner.ArgScanner, value: ?[]const u8, err: ParseError) ParseError {
+inline fn failOption(
+    diag: ?*Diagnostics,
+    args: []const []const u8,
+    token_index: usize,
+    last_short: u8,
+    value: ?[]const u8,
+    err: ParseError,
+) ParseError {
+    @branchHint(.cold);
     if (diag) |d| {
-        d.arg_index = sc.token_index;
-        d.option = sc.optionName();
+        d.arg_index = token_index;
+        d.option = scanner.ArgScanner.reconstructOptionName(args, token_index, last_short);
         d.value = value;
     }
     return err;
 }
 
+pub fn CommandLookup(comptime Hooks: type, comptime commands: anytype) type {
+    return struct {
+        const names = commandNames(commands);
+        const strict = options.isStrictKebab(Hooks);
+        const Table = options.SpellingTable(if (names.len <= 8) &.{} else buildEntries(), strict);
+
+        fn buildEntries() []const scanner.LongSlot {
+            comptime {
+                var buf: [names.len]scanner.LongSlot = undefined;
+                for (names, 0..) |name, idx| {
+                    buf[idx] = .{
+                        .name = options.kebab(name),
+                        .match = .{ .option = .{ .id = @intCast(idx), .mode = .none } },
+                    };
+                }
+                const final = buf;
+                return &final;
+            }
+        }
+
+        pub inline fn find(text: []const u8) ?u16 {
+            if (comptime names.len <= 8) {
+                inline for (names, 0..) |name, idx| {
+                    if (scanner.matchComptime(strict, comptime options.kebab(name), text)) return @intCast(idx);
+                }
+                return null;
+            }
+            if (text.len == 0) return null;
+            const h = scanner.hashSpelling(strict, text);
+            var idx: usize = h & Table.mask;
+            while (true) : (idx = (idx + 1) & Table.mask) {
+                const slot = Table.slots[idx];
+                if (slot.name.len == 0) return null;
+                if (scanner.matchCanonical(strict, slot.name, text)) return slot.match.option.id;
+            }
+        }
+    };
+}
+
 /// Parse one level: options visible in `scopes` and positionals until the args end or,
 /// when `commands` is non-empty, until a command name hands off to the next level.
 /// Initializes the matched command variant directly into `out_command`.
-pub fn parseLevel(
+pub inline fn parseLevel(
     comptime Hooks: type,
     comptime scopes: []const type,
     comptime commands: anytype,
@@ -199,34 +247,101 @@ pub fn parseLevel(
     diag: ?*Diagnostics,
     out_command: OutCommand(commands),
 ) ParseError!LevelResult(commands) {
+    comptime @setEvalBranchQuota(20_000);
     const V = options.View(Hooks, scopes);
-    const has_commands = comptime commandNames(commands).len > 0;
+    V.validate();
+    const names = comptime commandNames(commands);
+    const has_commands = names.len > 0;
     const Union = if (has_commands) CommandUnion(commands) else void;
 
     while (sc.next(V.resolver)) |token| switch (token) {
         .help => return ParseError.Help,
-        .end_options => if (has_commands) return fail(diag, null, null, null, ParseError.MissingCommand),
-        .unknown => return failOption(diag, sc, null, ParseError.UnknownOption),
-        .option => |o| V.bind(ptrs, o.scope, o.id, o.negated, o.value) catch |e| return failOption(diag, sc, o.value, e),
-        .positional => |p| if (!has_commands) {
-            positionals.append(p.value) catch |e| return fail(diag, p.index, null, p.value, e);
-        } else {
-            inline for (comptime commandNames(commands)) |name| {
-                if (options.matchSpelling(comptime options.isStrictKebab(Hooks), comptime options.kebab(name), p.value)) {
-                    if (diag) |d| d.pushCommand(p.value);
-                    out_command.* = @unionInit(Union, name, undefined);
-                    try parseCommand(Hooks, scopes[0], @field(commands, name), ptrs[0], sc, positionals, diag, &@field(out_command.*, name));
-                    return .{
-                        .name = p.value,
-                        .index = p.index,
-                    };
+        .end_options => {
+            if (has_commands) return fail(diag, null, null, null, ParseError.MissingCommand);
+            const start_idx = sc.i;
+            const rem = sc.takeRemaining();
+            if (positionals.len + rem.len > positionals.buf.len) {
+                const bad = positionals.buf.len - positionals.len;
+                return fail(diag, start_idx + bad, null, rem[bad], ParseError.TooManyPositionals);
+            }
+            if (rem.len > 0) {
+                @memcpy(positionals.buf[positionals.len..][0..rem.len], rem);
+                positionals.len += rem.len;
+            }
+            return;
+        },
+        .unknown => return failOption(diag, sc.args, sc.token_index, sc.last_short, null, ParseError.UnknownOption),
+        .option => |o| {
+            V.bind(ptrs, o.scope, o.id, o.negated, o.has_value, sc.value) catch |e|
+                return failOption(diag, sc.args, sc.token_index, sc.last_short, if (o.has_value) sc.value else null, e);
+        },
+        .positional => {
+            const pos_index = sc.token_index;
+            const pos_val = sc.args[pos_index];
+            if (!has_commands) {
+                positionals.append(pos_val) catch |e| return fail(diag, pos_index, null, pos_val, e);
+            } else {
+                const cmd_id = CommandLookup(Hooks, commands).find(pos_val) orelse
+                    return fail(diag, pos_index, null, pos_val, ParseError.UnknownCommand);
+                if (diag) |d| d.pushCommand(pos_val);
+                switch (cmd_id) {
+                    inline 0...names.len - 1 => |idx| {
+                        const name = names[idx];
+                        const child = @field(commands, name);
+                        out_command.* = @unionInit(Union, name, undefined);
+                        if (comptime !isBranch(child) and names.len <= 4) {
+                            const Opts = NodeOptions(child);
+                            initOptions(Opts, &@field(out_command.*, name));
+                            try parseLevel(Hooks, &.{ scopes[0], Opts }, .{}, .{ ptrs[0], &@field(out_command.*, name) }, sc, positionals, diag, {});
+                        } else {
+                            try parseCommand(Hooks, scopes[0], child, ptrs[0], sc, positionals, diag, &@field(out_command.*, name));
+                        }
+                        return .{
+                            .name = pos_val,
+                            .index = pos_index,
+                        };
+                    },
+                    else => unreachable,
                 }
             }
-            return fail(diag, p.index, null, p.value, ParseError.UnknownCommand);
         },
     };
 
     if (has_commands) return fail(diag, null, null, null, ParseError.MissingCommand) else return;
+}
+
+fn hasMultiField(comptime T: type) bool {
+    if (@typeInfo(T) != .@"struct") return false;
+    if (options.isMulti(T)) return true;
+    for (@typeInfo(T).@"struct".field_types) |F| {
+        if (hasMultiField(F)) return true;
+    }
+    return false;
+}
+
+inline fn initOptions(comptime T: type, ptr: *T) void {
+    if (comptime !hasMultiField(T)) {
+        ptr.* = .{};
+        return;
+    }
+    initOptionsFrom(T, ptr, T{});
+}
+
+fn initOptionsFrom(comptime T: type, ptr: *T, comptime def: T) void {
+    const info = @typeInfo(T).@"struct";
+    inline for (info.field_names, info.field_types) |name, F| {
+        if (comptime options.isMulti(F)) {
+            const f_def = @field(def, name);
+            @field(ptr.*, name).len = f_def.len;
+            if (comptime f_def.len > 0) {
+                @memcpy(@field(ptr.*, name).buffer[0..f_def.len], f_def.buffer[0..f_def.len]);
+            }
+        } else if (comptime hasMultiField(F)) {
+            initOptionsFrom(F, &@field(ptr.*, name), @field(def, name));
+        } else {
+            @field(ptr.*, name) = @field(def, name);
+        }
+    }
 }
 
 fn parseCommand(
@@ -242,10 +357,10 @@ fn parseCommand(
     const Opts = NodeOptions(node);
     const scopes: []const type = &.{ Global, Opts };
     if (comptime !isBranch(node)) {
-        out.* = .{};
+        initOptions(Opts, out);
         return parseLevel(Hooks, scopes, .{}, .{ global, out }, sc, positionals, diag, {});
     }
-    out.options = .{};
+    initOptions(Opts, &out.options);
     const found = try parseLevel(Hooks, scopes, node.commands, .{ global, &out.options }, sc, positionals, diag, &out.command);
     out.command_name = found.name;
     out.command_index = found.index;

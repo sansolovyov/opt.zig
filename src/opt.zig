@@ -60,7 +60,7 @@ pub fn parseValue(comptime T: type, comptime Hooks: type, text: []const u8) Pars
 
 /// Parse args into `opts`, which may be pre-filled (defaults, a config file). Returns the
 /// positional args, stored in `positionals_buf`. On error, `diag` (if given) tells where.
-pub fn parse(comptime T: type, opts: *T, args: []const []const u8, positionals_buf: [][]const u8, diag: ?*Diagnostics) ParseError![]const []const u8 {
+pub inline fn parse(comptime T: type, opts: *T, args: []const []const u8, positionals_buf: [][]const u8, diag: ?*Diagnostics) ParseError![]const []const u8 {
     return parseWith(T, NoHooks, opts, args, positionals_buf, diag);
 }
 
@@ -72,18 +72,18 @@ pub fn parse(comptime T: type, opts: *T, args: []const []const u8, positionals_b
 ///
 /// `decodeScalar` is tried first for every value type; null falls back to built-in parsing
 /// (an error for types marked by `isScalar`). Field `meta.parse` still wins over hooks.
-pub fn parseWith(comptime T: type, comptime Hooks: type, opts: *T, args: []const []const u8, positionals_buf: [][]const u8, diag: ?*Diagnostics) ParseError![]const []const u8 {
+pub inline fn parseWith(comptime T: type, comptime Hooks: type, opts: *T, args: []const []const u8, positionals_buf: [][]const u8, diag: ?*Diagnostics) ParseError![]const []const u8 {
     return parseScopesWith(&.{T}, Hooks, .{opts}, args, positionals_buf, diag);
 }
 
 /// Parse args into multiple option structs together (e.g. `&.{ Global, Control, Config }`),
 /// validating that option names and short flags are unambiguous across all scopes.
-pub fn parseScopes(comptime scopes: []const type, ptrs: Ptrs(scopes), args: []const []const u8, positionals_buf: [][]const u8, diag: ?*Diagnostics) ParseError![]const []const u8 {
+pub inline fn parseScopes(comptime scopes: []const type, ptrs: Ptrs(scopes), args: []const []const u8, positionals_buf: [][]const u8, diag: ?*Diagnostics) ParseError![]const []const u8 {
     return parseScopesWith(scopes, NoHooks, ptrs, args, positionals_buf, diag);
 }
 
 /// Like `parseScopes`, with custom scalar hooks.
-pub fn parseScopesWith(comptime scopes: []const type, comptime Hooks: type, ptrs: Ptrs(scopes), args: []const []const u8, positionals_buf: [][]const u8, diag: ?*Diagnostics) ParseError![]const []const u8 {
+pub inline fn parseScopesWith(comptime scopes: []const type, comptime Hooks: type, ptrs: Ptrs(scopes), args: []const []const u8, positionals_buf: [][]const u8, diag: ?*Diagnostics) ParseError![]const []const u8 {
     if (diag) |d| d.reset();
     var sc = scanner.ArgScanner.init(args);
     var positionals: parser.Positionals = .{ .buf = positionals_buf };
@@ -148,7 +148,7 @@ pub fn CommandParser(comptime spec: anytype) type {
         /// Parse args into `global` and `result` in place, avoiding copies of large `Command`
         /// unions. `global` may be pre-filled; `result` is initialized on success and left
         /// undefined on error.
-        pub fn parseInto(global: *Global, result: *Result, args: []const []const u8, positionals_buf: [][]const u8, diag: ?*Diagnostics) ParseError!void {
+        pub inline fn parseInto(global: *Global, result: *Result, args: []const []const u8, positionals_buf: [][]const u8, diag: ?*Diagnostics) ParseError!void {
             if (diag) |d| d.reset();
             var sc = scanner.ArgScanner.init(args);
             var positionals: parser.Positionals = .{ .buf = positionals_buf };
@@ -161,7 +161,7 @@ pub fn CommandParser(comptime spec: anytype) type {
         /// Parse args into `global`, which may be pre-filled (defaults, a config file), and
         /// the selected command. On error, `diag` (if given) tells where; on `error.Help`,
         /// `diag.commandPath()` is the command whose help was asked for.
-        pub fn parse(global: *Global, args: []const []const u8, positionals_buf: [][]const u8, diag: ?*Diagnostics) ParseError!Result {
+        pub inline fn parse(global: *Global, args: []const []const u8, positionals_buf: [][]const u8, diag: ?*Diagnostics) ParseError!Result {
             var result: Result = undefined;
             try parseInto(global, &result, args, positionals_buf, diag);
             return result;
@@ -176,16 +176,19 @@ pub fn CommandParser(comptime spec: anytype) type {
 
         fn printNode(comptime commands: anytype, comptime prefix: []const []const u8, path: []const []const u8, w: *std.Io.Writer) PrintError!void {
             if (path.len == 0) return (comptime usage.commandHelp(spec, Hooks, prefix)).write(w);
-            inline for (comptime parser.commandNames(commands)) |name| {
-                if (options.matchSpelling(comptime options.isStrictKebab(Hooks), comptime options.kebab(name), path[0])) {
+            const names = comptime parser.commandNames(commands);
+            const cmd_id = parser.CommandLookup(Hooks, commands).find(path[0]) orelse return error.UnknownCommand;
+            switch (cmd_id) {
+                inline 0...names.len - 1 => |idx| {
+                    const name = names[idx];
                     const node = @field(commands, name);
                     const here = prefix ++ &[_][]const u8{name};
                     if (comptime parser.isBranch(node)) return printNode(node.commands, here, path[1..], w);
                     if (path.len > 1) return error.UnknownCommand;
                     return (comptime usage.commandHelp(spec, Hooks, here)).write(w);
-                }
+                },
+                else => unreachable,
             }
-            return error.UnknownCommand;
         }
     };
 }

@@ -26,11 +26,11 @@ pub const Diagnostics = struct {
     /// The offending text: an option's value, an extra positional, or an unknown command.
     value: ?[]const u8 = null,
 
+    command_len: u8 = 0,
     command_buf: [max_command_depth][]const u8 = undefined,
-    command_len: usize = 0,
 
     /// Reset diagnostic fields before a parse without overwriting `command_buf`.
-    pub fn reset(self: *Diagnostics) void {
+    pub inline fn reset(self: *Diagnostics) void {
         self.arg_index = null;
         self.option = null;
         self.value = null;
@@ -43,7 +43,7 @@ pub const Diagnostics = struct {
         return self.command_buf[0..self.command_len];
     }
 
-    pub fn pushCommand(self: *Diagnostics, name: []const u8) void {
+    pub inline fn pushCommand(self: *Diagnostics, name: []const u8) void {
         // CommandParser rejects trees deeper than max_command_depth at comptime.
         self.command_buf[self.command_len] = name;
         self.command_len += 1;

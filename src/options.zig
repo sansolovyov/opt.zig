@@ -282,7 +282,10 @@ fn makeSpec(comptime Owner: type, comptime Hooks: type, comptime name: []const u
 
     const short: ?u8 = if (hasMeta(Owner, field, "short")) metaValue(Owner, field, "short") else null;
     if (std.mem.eql(u8, "help", name)) @compileError("--help is reserved for help: " ++ @typeName(Owner) ++ "." ++ field);
-    if (short != null and short.? == 'h') @compileError("-h is reserved for help: --" ++ kebab(name));
+    if (short) |c| {
+        if (c == 'h') @compileError("-h is reserved for help: --" ++ kebab(name));
+        if (c >= 128) @compileError("short option must be ASCII: --" ++ kebab(name));
+    }
 
     return .{
         .name = name,
@@ -338,20 +341,16 @@ fn metaValue(comptime Owner: type, comptime field: []const u8, comptime key: []c
     return @field(@field(Owner.meta, field), key);
 }
 
+pub const matchComptime = scanner.matchComptime;
 /// Match a kebab-normalized spelling (no `_`) against `text`, honoring `strict_kebab`.
-pub fn matchSpelling(strict_kebab: bool, canonical: []const u8, text: []const u8) bool {
-    if (strict_kebab) return std.mem.eql(u8, canonical, text);
-    return spellingMatches(canonical, text);
+pub inline fn matchSpelling(strict_kebab: bool, canonical: []const u8, text: []const u8) bool {
+    return scanner.matchCanonical(strict_kebab, canonical, text);
 }
 
 /// Match a kebab-normalized spelling (no `_`) against `text`: `-` in `canonical` also
 /// matches `_` in `text`, so `dry-run` and `dry_run` both match `dry-run`.
 pub fn spellingMatches(canonical: []const u8, text: []const u8) bool {
-    if (canonical.len != text.len) return false;
-    for (canonical, text) |a, b| {
-        if (a != b and !(a == '-' and b == '_')) return false;
-    }
-    return true;
+    return scanner.matchCanonical(false, canonical, text);
 }
 
 pub fn sameSpelling(a: []const u8, b: []const u8) bool {
@@ -380,15 +379,62 @@ pub fn kebab(comptime name: []const u8) []const u8 {
 }
 
 // ---------------------------------------------------------------------------
-// Scopes and Views: one compiled lookup table + bind function per option struct,
-// composed into a thin View over the scopes visible at one point of a parse.
+// Comptime open-addressed spelling table
 
-/// One option struct compiled into a `.rodata` lookup table and a single `bind` function.
+pub fn SpellingTable(comptime entries: []const scanner.LongSlot, comptime strict_kebab: bool) type {
+    return struct {
+        const cap: usize = std.math.ceilPowerOfTwoAssert(usize, @max(4, entries.len * 2));
+        pub const mask: usize = cap - 1;
+        pub const slots: [cap]scanner.LongSlot = buildSlots();
+
+        fn buildSlots() [cap]scanner.LongSlot {
+            comptime {
+                @setEvalBranchQuota(200_000);
+                var out: [cap]scanner.LongSlot = @splat(.{});
+                for (entries) |e| {
+                    var idx: usize = scanner.hashSpelling(strict_kebab, e.name) & (cap - 1);
+                    while (true) : (idx = (idx + 1) & (cap - 1)) {
+                        if (out[idx].name.len == 0) {
+                            out[idx] = e;
+                            break;
+                        }
+                        if (scanner.matchCanonical(strict_kebab, out[idx].name, e.name)) {
+                            // Earlier entry wins (full option name over `--no-*`).
+                            break;
+                        }
+                    }
+                }
+                return out;
+            }
+        }
+    };
+}
+
+// ---------------------------------------------------------------------------
+// Scopes and Views: per-scope validation + bind, composed into an O(1) `.rodata` View.
+
+/// One option struct compiled into per-scope lookup data and a `bind` function.
 /// Shared across every `View` that includes `S` (e.g. `Global` across all subcommands).
 pub fn Scope(comptime Hooks: type, comptime S: type) type {
     return struct {
+        const strict: bool = isStrictKebab(Hooks);
         pub const all_specs: []const Spec = validateScope(specs(S, Hooks));
         pub const lookup: [all_specs.len]LookupEntry = buildLookup();
+
+        const use_inline_long: bool = all_specs.len <= 12;
+        const short_slots: [countShorts()]scanner.ShortSlot = buildShorts();
+        const long_entries: [countLongs()]scanner.LongSlot = buildLongs();
+        const LongTable = SpellingTable(&long_entries, strict);
+
+        pub fn scopeTable(comptime scope_idx: u8) scanner.ScopeTable {
+            return .{
+                .scope = scope_idx,
+                .shorts = &short_slots,
+                .entries = if (use_inline_long) &long_entries else &.{},
+                .long_slots = &LongTable.slots,
+                .long_mask = LongTable.mask,
+            };
+        }
 
         fn buildLookup() [all_specs.len]LookupEntry {
             comptime {
@@ -405,19 +451,106 @@ pub fn Scope(comptime Hooks: type, comptime S: type) type {
             }
         }
 
-        pub fn bind(ptr: *S, local_id: u16, negated: bool, value: ?[]const u8) ParseError!void {
+        fn countShorts() usize {
+            comptime {
+                var n: usize = 0;
+                for (all_specs) |s| {
+                    if (s.short != null) n += 1;
+                }
+                return n;
+            }
+        }
+
+        fn buildShorts() [countShorts()]scanner.ShortSlot {
+            comptime {
+                var out: [countShorts()]scanner.ShortSlot = undefined;
+                var pos: usize = 0;
+                for (all_specs, 0..) |s, local_id| {
+                    if (s.short) |c| {
+                        out[pos] = .{
+                            .byte = c,
+                            .mode = s.mode,
+                            .id = @intCast(local_id),
+                        };
+                        pos += 1;
+                    }
+                }
+                return out;
+            }
+        }
+
+        fn countLongs() usize {
+            comptime {
+                var n: usize = 0;
+                for (all_specs) |s| {
+                    n += 1;
+                    if (s.negatable) n += 1;
+                }
+                return n;
+            }
+        }
+
+        fn buildLongs() [countLongs()]scanner.LongSlot {
+            comptime {
+                var out: [countLongs()]scanner.LongSlot = undefined;
+                var pos: usize = 0;
+                // Positive options first so full names win over `--no-*` negations.
+                for (all_specs, 0..) |s, local_id| {
+                    out[pos] = .{
+                        .name = kebab(s.name),
+                        .match = .{ .option = .{
+                            .id = @intCast(local_id),
+                            .mode = s.mode,
+                        } },
+                    };
+                    pos += 1;
+                }
+                for (all_specs, 0..) |s, local_id| {
+                    if (s.negatable) {
+                        out[pos] = .{
+                            .name = "no-" ++ kebab(s.name),
+                            .match = .{ .negated = .{
+                                .id = @intCast(local_id),
+                            } },
+                        };
+                        pos += 1;
+                    }
+                }
+                return out;
+            }
+        }
+
+        fn bindShared(ptr: *S, local_id: u16, negated: bool, has_value: bool, val_text: []const u8) ParseError!void {
             if (comptime all_specs.len == 0) unreachable;
             switch (local_id) {
                 inline 0...all_specs.len - 1 => |i| {
                     const s = all_specs[i];
                     const field_ptr = fieldPtr(s, ptr);
                     if (comptime s.negatable) {
-                        if (negated) return bindNegated(s, field_ptr, value);
+                        if (negated) return bindNegated(s, field_ptr, has_value);
                     }
-                    return bindValue(Hooks, s, field_ptr, value);
+                    return bindValue(Hooks, s, field_ptr, has_value, val_text);
                 },
                 else => unreachable,
             }
+        }
+
+        pub inline fn bind(ptr: *S, local_id: u16, negated: bool, has_value: bool, val_text: []const u8) ParseError!void {
+            if (comptime all_specs.len == 0) unreachable;
+            if (comptime all_specs.len <= 8) {
+                switch (local_id) {
+                    inline 0...all_specs.len - 1 => |i| {
+                        const s = all_specs[i];
+                        const field_ptr = fieldPtr(s, ptr);
+                        if (comptime s.negatable) {
+                            if (negated) return bindNegated(s, field_ptr, has_value);
+                        }
+                        return bindValue(Hooks, s, field_ptr, has_value, val_text);
+                    },
+                    else => unreachable,
+                }
+            }
+            return bindShared(ptr, local_id, negated, has_value, val_text);
         }
     };
 }
@@ -435,42 +568,6 @@ fn validateScope(comptime list: []const Spec) []const Spec {
     }
 }
 
-noinline fn resolveLongTables(tables: []const []const LookupEntry, strict_kebab: bool, text: []const u8) ?scanner.Match {
-    if (std.mem.eql(u8, "help", text)) return .help;
-    for (tables, 0..) |entries, scope_idx| {
-        for (entries, 0..) |entry, local_id| {
-            if (matchSpelling(strict_kebab, entry.name, text)) {
-                return .{ .option = .{ .scope = @intCast(scope_idx), .id = @intCast(local_id), .mode = entry.mode } };
-            }
-        }
-    }
-    // A full name always wins; `no-x` is a negation only when nothing is named `no_x`.
-    const neg_sep = text.len > 3 and (if (strict_kebab) text[2] == '-' else isSeparator(text[2]));
-    if (neg_sep and text[0] == 'n' and text[1] == 'o') {
-        const rest = text[3..];
-        for (tables, 0..) |entries, scope_idx| {
-            for (entries, 0..) |entry, local_id| {
-                if (entry.negatable and matchSpelling(strict_kebab, entry.name, rest)) {
-                    return .{ .negated = .{ .scope = @intCast(scope_idx), .id = @intCast(local_id) } };
-                }
-            }
-        }
-    }
-    return null;
-}
-
-noinline fn resolveShortTables(tables: []const []const LookupEntry, c: u8) ?scanner.Match {
-    if (c == 'h') return .help;
-    for (tables, 0..) |entries, scope_idx| {
-        for (entries, 0..) |entry, local_id| {
-            if (entry.short) |short| {
-                if (short == c) return .{ .option = .{ .scope = @intCast(scope_idx), .id = @intCast(local_id), .mode = entry.mode } };
-            }
-        }
-    }
-    return null;
-}
-
 /// Tuple of pointers to the option structs of a view.
 pub fn Ptrs(comptime scopes: []const type) type {
     comptime {
@@ -480,20 +577,48 @@ pub fn Ptrs(comptime scopes: []const type) type {
     }
 }
 
-/// The options visible together: validates ambiguity across scopes, iterates each
-/// scope's `.rodata` lookup table, and dispatches `bind` by `(scope_idx, local_id)`.
+/// The options visible together: validates ambiguity across scopes and composes their
+/// shared per-scope lookup tables without duplicating `.rodata` across subcommands.
 pub fn View(comptime Hooks: type, comptime scopes: []const type) type {
     return struct {
+        const strict: bool = isStrictKebab(Hooks);
         const validated: void = validateCross();
-        const tables: [scopes.len][]const LookupEntry = buildTables();
+        const scope_tables: [countNonEmptyScopes()]scanner.ScopeTable = buildScopeTables();
 
         pub const resolver: scanner.Resolver = .{
-            .resolveLong = resolveLong,
-            .resolveShort = resolveShort,
+            .scopes = &scope_tables,
+            .strict_kebab = strict,
         };
 
         pub fn validate() void {
             _ = validated;
+        }
+
+        fn countNonEmptyScopes() usize {
+            comptime {
+                _ = validated;
+                var n: usize = 0;
+                for (scopes) |S| {
+                    if (Scope(Hooks, S).all_specs.len > 0) n += 1;
+                }
+                return n;
+            }
+        }
+
+        fn buildScopeTables() [countNonEmptyScopes()]scanner.ScopeTable {
+            comptime {
+                _ = validated;
+                var out: [countNonEmptyScopes()]scanner.ScopeTable = undefined;
+                var pos: usize = 0;
+                for (scopes, 0..) |S, scope_idx| {
+                    const Sc = Scope(Hooks, S);
+                    if (Sc.all_specs.len > 0) {
+                        out[pos] = Sc.scopeTable(@intCast(scope_idx));
+                        pos += 1;
+                    }
+                }
+                return out;
+            }
         }
 
         fn validateCross() void {
@@ -515,28 +640,11 @@ pub fn View(comptime Hooks: type, comptime scopes: []const type) type {
             }
         }
 
-        fn buildTables() [scopes.len][]const LookupEntry {
-            comptime {
-                _ = validated;
-                var out: [scopes.len][]const LookupEntry = undefined;
-                for (scopes, 0..) |S, i| out[i] = &Scope(Hooks, S).lookup;
-                return out;
-            }
-        }
-
-        pub fn resolveLong(text: []const u8) ?scanner.Match {
-            return resolveLongTables(&tables, comptime isStrictKebab(Hooks), text);
-        }
-
-        pub fn resolveShort(c: u8) ?scanner.Match {
-            return resolveShortTables(&tables, c);
-        }
-
-        pub fn bind(ptrs: Ptrs(scopes), scope_idx: u8, local_id: u16, negated: bool, value: ?[]const u8) ParseError!void {
+        pub inline fn bind(ptrs: Ptrs(scopes), scope_idx: u8, local_id: u16, negated: bool, has_value: bool, val_text: []const u8) ParseError!void {
             if (comptime scopes.len == 0) unreachable;
             switch (scope_idx) {
                 inline 0...scopes.len - 1 => |i| {
-                    return Scope(Hooks, scopes[i]).bind(ptrs[i], local_id, negated, value);
+                    return Scope(Hooks, scopes[i]).bind(ptrs[i], local_id, negated, has_value, val_text);
                 },
                 else => unreachable,
             }
@@ -573,9 +681,9 @@ fn pathPtr(comptime T: type, ptr: *T, comptime path: []const []const u8) *PathTy
     return pathPtr(@FieldType(T, path[0]), &@field(ptr.*, path[0]), path[1..]);
 }
 
-fn bindNegated(comptime s: Spec, ptr: *s.Field(), value: ?[]const u8) ParseError!void {
+fn bindNegated(comptime s: Spec, ptr: *s.Field(), has_value: bool) ParseError!void {
     // `--no-x=value` is meaningless.
-    if (value != null) return ParseError.InvalidValue;
+    if (has_value) return ParseError.InvalidValue;
     if (comptime hasMeta(s.Owner, s.field, "no_value")) {
         ptr.* = metaValue(s.Owner, s.field, "no_value");
     } else if (comptime s.kind == .flag) {
@@ -586,26 +694,32 @@ fn bindNegated(comptime s: Spec, ptr: *s.Field(), value: ?[]const u8) ParseError
     } else unreachable; // the view never resolves `--no-x` for a non-negatable option
 }
 
-fn bindValue(comptime Hooks: type, comptime s: Spec, ptr: *s.Field(), value: ?[]const u8) ParseError!void {
+fn bindValue(comptime Hooks: type, comptime s: Spec, ptr: *s.Field(), has_value: bool, text: []const u8) ParseError!void {
     if (comptime s.kind == .flag) {
         // Flags never take a value: `--verbose=false` is an error, not `true`.
-        if (value != null) return ParseError.InvalidValue;
+        if (has_value) return ParseError.InvalidValue;
         ptr.* = true;
         return;
     }
 
-    const text = value orelse {
+    if (!has_value) {
         if (comptime hasMeta(s.Owner, s.field, "flag_value")) {
             ptr.* = metaValue(s.Owner, s.field, "flag_value");
             return;
         }
         return ParseError.MissingValue;
-    };
+    }
 
     switch (comptime s.kind) {
         .flag => unreachable,
-        .value => ptr.* = try parseValue(s.Value, Hooks, text),
-        .list => ptr.append(try parseValue(s.Value, Hooks, text)) catch return ParseError.TooManyValues,
+        .value => ptr.* = if (comptime s.Value == []const u8 and !@hasDecl(Hooks, "decodeScalar"))
+            text
+        else
+            try parseValue(s.Value, Hooks, text),
+        .list => ptr.append(if (comptime s.Value == []const u8 and !@hasDecl(Hooks, "decodeScalar"))
+            text
+        else
+            try parseValue(s.Value, Hooks, text)) catch return ParseError.TooManyValues,
         .custom => {
             const result = metaValue(s.Owner, s.field, "parse")(text);
             ptr.* = switch (@typeInfo(@TypeOf(result))) {
@@ -707,8 +821,8 @@ fn parseEnum(comptime T: type, text: []const u8) ?T {
         }
         break :blk buf;
     };
-    for (entries) |e| {
-        if (spellingMatches(e.name, text)) return e.value;
+    inline for (entries) |e| {
+        if (matchComptime(false, e.name, text)) return e.value;
     }
     return null;
 }
@@ -728,7 +842,7 @@ pub fn Multi(comptime Elem: type, comptime max_len: usize) type {
         buffer: [capacity]Elem = undefined,
         len: usize = 0,
 
-        pub fn append(self: *Self, item: Elem) error{Overflow}!void {
+        pub inline fn append(self: *Self, item: Elem) error{Overflow}!void {
             if (self.len >= capacity) return error.Overflow;
             self.buffer[self.len] = item;
             self.len += 1;
