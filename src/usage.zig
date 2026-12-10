@@ -38,8 +38,21 @@ pub fn scopesHelp(comptime scopes: []const type, comptime Hooks: type) []const u
     }
 }
 
+/// Help text for a command, split into its command-specific prefix and the shared
+/// global options section so commands with the same column width share one `.rodata`
+/// literal for global options.
+pub const CommandHelp = struct {
+    local: []const u8,
+    global: []const u8,
+
+    pub fn write(self: CommandHelp, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        if (self.local.len > 0) try w.writeAll(self.local);
+        return w.writeAll(self.global);
+    }
+};
+
 /// Help text for the command at `path` (canonical field names; empty for the root).
-pub fn commandHelp(comptime spec: anytype, comptime Hooks: type, comptime path: []const []const u8) []const u8 {
+pub fn commandHelp(comptime spec: anytype, comptime Hooks: type, comptime path: []const []const u8) CommandHelp {
     comptime {
         @setEvalBranchQuota(1_000_000);
         const node = walk(spec.commands, path, 1, .{
@@ -50,15 +63,15 @@ pub fn commandHelp(comptime spec: anytype, comptime Hooks: type, comptime path: 
         const scopes = node.scopes;
         const depths = node.depths;
 
-        var out: []const u8 = "";
+        var local: []const u8 = "";
         if (@hasField(@TypeOf(spec), "name")) {
-            out = out ++ "Usage: " ++ spec.name;
-            for (path) |segment| out = out ++ " " ++ options.kebab(segment);
-            out = out ++ (if (node.commands != null) " <command>" else "") ++ " [options]\n\n";
+            local = local ++ "Usage: " ++ spec.name;
+            for (path) |segment| local = local ++ " " ++ options.kebab(segment);
+            local = local ++ (if (node.commands != null) " <command>" else "") ++ " [options]\n\n";
         }
-        if (node.desc) |d| out = out ++ d ++ "\n\n";
+        if (node.desc) |d| local = local ++ d ++ "\n\n";
         if (node.commands) |commands| {
-            out = out ++ "Commands:\n" ++ table(commands, commandWidth(commands)) ++ "\n";
+            local = local ++ "Commands:\n" ++ table(commands, commandWidth(commands)) ++ "\n";
         }
 
         // One width for all option tables so their help columns line up.
@@ -66,17 +79,26 @@ pub fn commandHelp(comptime spec: anytype, comptime Hooks: type, comptime path: 
         for (scopes) |S| all = all ++ optionEntries(S, Hooks);
         const width = optionWidth(all);
 
-        // The command's own options first, global options (and help) last.
+        // The command's own options first; global options (and help) live in `.global`.
         var i = scopes.len;
-        while (i > 0) {
+        while (i > 1) {
             i -= 1;
-            var entries = optionEntries(scopes[i], Hooks);
-            if (i == 0) entries = entries ++ &[_]Entry{help_entry};
+            const entries = optionEntries(scopes[i], Hooks);
             if (entries.len == 0) continue;
-            out = out ++ scopeLabel(path, depths[i]) ++ ":\n" ++ table(entries, width);
-            if (i > 0) out = out ++ "\n";
+            local = local ++ scopeLabel(path, depths[i]) ++ ":\n" ++ table(entries, width) ++ "\n";
         }
-        return out;
+        return .{
+            .local = local,
+            .global = globalSection(spec.global, Hooks, width),
+        };
+    }
+}
+
+fn globalSection(comptime Global: type, comptime Hooks: type, comptime width: usize) []const u8 {
+    comptime {
+        @setEvalBranchQuota(1_000_000);
+        const entries = optionEntries(Global, Hooks) ++ &[_]Entry{help_entry};
+        return "Global options:\n" ++ table(entries, width);
     }
 }
 

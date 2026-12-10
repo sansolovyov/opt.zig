@@ -164,14 +164,14 @@ pub fn CommandParser(comptime spec: anytype) type {
         }
 
         fn printNode(comptime commands: anytype, comptime prefix: []const []const u8, path: []const []const u8, w: *std.Io.Writer) PrintError!void {
-            if (path.len == 0) return w.writeAll(comptime usage.commandHelp(spec, Hooks, prefix));
+            if (path.len == 0) return (comptime usage.commandHelp(spec, Hooks, prefix)).write(w);
             inline for (comptime parser.commandNames(commands)) |name| {
                 if (options.matchSpelling(comptime options.isStrictKebab(Hooks), comptime options.kebab(name), path[0])) {
                     const node = @field(commands, name);
                     const here = prefix ++ &[_][]const u8{name};
                     if (comptime parser.isBranch(node)) return printNode(node.commands, here, path[1..], w);
                     if (path.len > 1) return error.UnknownCommand;
-                    return w.writeAll(comptime usage.commandHelp(spec, Hooks, here));
+                    return (comptime usage.commandHelp(spec, Hooks, here)).write(w);
                 }
             }
             return error.UnknownCommand;
@@ -1923,4 +1923,82 @@ test "hyphenated enum tag accepts underscore spelling" {
     try parseNoPositionals(Opts, &opts, &.{ "--mode", "normal" });
     try std.testing.expectEqual(Mode.normal, opts.mode);
     try std.testing.expectError(error.InvalidValue, parseNoPositionals(Opts, &opts, &.{ "--mode", "unknown" }));
+}
+
+test "CommandParser help shares global options section across commands with equal width" {
+    const Global = struct {
+        verbose: bool = false,
+        pub const meta = .{ .verbose = .{ .short = 'v', .help = "Verbose output" } };
+    };
+    const spec = .{
+        .name = "app",
+        .global = Global,
+        .commands = .{
+            .alpha = struct { count: u8 = 1 },
+            .beta = struct {},
+            .wide = struct { a_very_long_option_that_widens_help: u32 = 2 },
+        },
+    };
+    const root_help = comptime usage.commandHelp(spec, NoHooks, &.{});
+    const alpha_help = comptime usage.commandHelp(spec, NoHooks, &.{"alpha"});
+    const beta_help = comptime usage.commandHelp(spec, NoHooks, &.{"beta"});
+    const wide_help = comptime usage.commandHelp(spec, NoHooks, &.{"wide"});
+
+    // Commands with the same option column width share one `.rodata` global section.
+    try std.testing.expectEqual(root_help.global.ptr, alpha_help.global.ptr);
+    try std.testing.expectEqual(root_help.global.ptr, beta_help.global.ptr);
+    try std.testing.expectEqualStrings(root_help.global, alpha_help.global);
+    try std.testing.expect(root_help.global.ptr != wide_help.global.ptr);
+
+    // Output stays aligned and byte-identical for commands with options, without options, and with wide options.
+    const Cli = CommandParser(spec);
+    var buf: [1024]u8 = undefined;
+
+    var w = std.Io.Writer.fixed(&buf);
+    try Cli.printUsage(&.{"alpha"}, &w);
+    try std.testing.expectEqualStrings(
+        \\Usage: app alpha [options]
+        \\
+        \\Options:
+        \\      --count <u8>            (default: 1)
+        \\
+        \\Global options:
+        \\  -v, --verbose               Verbose output
+        \\  -h, --help                  Show this help
+        \\
+    , w.buffered());
+
+    w = std.Io.Writer.fixed(&buf);
+    try Cli.printUsage(&.{"beta"}, &w);
+    try std.testing.expectEqualStrings(
+        \\Usage: app beta [options]
+        \\
+        \\Global options:
+        \\  -v, --verbose               Verbose output
+        \\  -h, --help                  Show this help
+        \\
+    , w.buffered());
+
+    w = std.Io.Writer.fixed(&buf);
+    try Cli.printUsage(&.{"wide"}, &w);
+    const wide_out = w.buffered();
+    const opt_col = std.mem.indexOf(u8, wide_out, "(default: 2)").? -
+        std.mem.indexOf(u8, wide_out, "      --a-very-long-option-that-widens-help").?;
+    const glob_col = std.mem.indexOf(u8, wide_out, "Verbose output").? -
+        std.mem.indexOf(u8, wide_out, "  -v, --verbose").?;
+    try std.testing.expectEqual(opt_col, glob_col);
+
+    // Unnamed parser with an empty leaf command has an empty local prefix and still prints global options.
+    const Minimal = CommandParser(.{
+        .global = Global,
+        .commands = .{ .noop = struct {} },
+    });
+    w = std.Io.Writer.fixed(&buf);
+    try Minimal.printUsage(&.{"noop"}, &w);
+    try std.testing.expectEqualStrings(
+        \\Global options:
+        \\  -v, --verbose               Verbose output
+        \\  -h, --help                  Show this help
+        \\
+    , w.buffered());
 }
