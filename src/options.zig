@@ -78,15 +78,44 @@ pub fn specs(comptime T: type, comptime Hooks: type) []const Spec {
             @compileError("hooks declare isScalar but not decodeScalar: " ++ @typeName(Hooks));
         }
         _ = isStrictKebab(Hooks);
-        return collect(T, Hooks, "", &.{});
+        const total = countSpecs(T, Hooks);
+        var buf: [total]Spec = undefined;
+        var pos: usize = 0;
+        collectInto(T, Hooks, "", &.{}, &buf, &pos);
+        const final = buf;
+        return &final;
     }
 }
 
-fn collect(comptime T: type, comptime Hooks: type, comptime prefix: []const u8, comptime parents: []const []const u8) []const Spec {
+fn countSpecs(comptime T: type, comptime Hooks: type) usize {
     comptime {
         validateMetaEntries(T);
         const meta_only = isMetaOnly(T);
-        var out: []const Spec = &.{};
+        var total: usize = 0;
+        const info = @typeInfo(T).@"struct";
+        for (info.field_names, info.field_types) |field_name, F| {
+            if (isSkipped(T, field_name)) continue;
+            if (meta_only and !hasMetaEntry(T, field_name)) continue;
+            if (!hasMeta(T, field_name, "parse") and isSection(F, Hooks)) {
+                total += countSpecs(F, Hooks);
+            } else {
+                total += 1;
+            }
+        }
+        return total;
+    }
+}
+
+fn collectInto(
+    comptime T: type,
+    comptime Hooks: type,
+    comptime prefix: []const u8,
+    comptime parents: []const []const u8,
+    comptime out: []Spec,
+    comptime pos: *usize,
+) void {
+    comptime {
+        const meta_only = isMetaOnly(T);
         const info = @typeInfo(T).@"struct";
         for (info.field_names, info.field_types) |field_name, F| {
             if (isSkipped(T, field_name)) continue;
@@ -103,7 +132,7 @@ fn collect(comptime T: type, comptime Hooks: type, comptime prefix: []const u8, 
                     validateOptionName(T, field_name, custom);
                     break :blk prefix ++ custom ++ "_";
                 } else prefix ++ field_name ++ "_";
-                out = out ++ collect(F, Hooks, section_prefix, parents ++ .{@as([]const u8, field_name)});
+                collectInto(F, Hooks, section_prefix, parents ++ .{@as([]const u8, field_name)}, out, pos);
             } else {
                 if (@typeInfo(F) == .optional and isSection(@typeInfo(F).optional.child, Hooks)) {
                     @compileError("optional nested option structs are not supported: " ++ @typeName(T) ++ "." ++ field_name);
@@ -112,10 +141,10 @@ fn collect(comptime T: type, comptime Hooks: type, comptime prefix: []const u8, 
                     validateOptionName(T, field_name, custom);
                     break :blk custom;
                 } else field_name;
-                out = out ++ .{makeSpec(T, Hooks, prefix ++ local_name, parents, field_name)};
+                out[pos.*] = makeSpec(T, Hooks, prefix ++ local_name, parents, field_name);
+                pos.* += 1;
             }
         }
-        return out;
     }
 }
 
@@ -180,7 +209,6 @@ fn validateOptionName(comptime Owner: type, comptime field_name: []const u8, com
 
 fn makeSpec(comptime Owner: type, comptime Hooks: type, comptime name: []const u8, comptime parents: []const []const u8, comptime field: []const u8) Spec {
     const F = @FieldType(Owner, field);
-    const display = "--" ++ kebab(name);
     const kind: Kind = if (hasMeta(Owner, field, "parse"))
         .custom
     else if (F == bool or F == ?bool)
@@ -197,18 +225,18 @@ fn makeSpec(comptime Owner: type, comptime Hooks: type, comptime name: []const u
         .value => if (@typeInfo(F) == .optional) @typeInfo(F).optional.child else F,
     };
     if ((kind == .value or kind == .list) and !isScalar(Value, Hooks)) {
-        @compileError("unsupported option type " ++ @typeName(F) ++ " for " ++ display ++
+        @compileError("unsupported option type " ++ @typeName(F) ++ " for --" ++ kebab(name) ++
             "; use meta .parse or declare it in hooks isScalar/decodeScalar");
     }
 
     const has_flag_value = hasMeta(Owner, field, "flag_value");
     if (has_flag_value and (kind == .flag or kind == .list)) {
-        @compileError("meta .flag_value is not allowed on " ++ display ++ ": it never takes a single value");
+        @compileError("meta .flag_value is not allowed on --" ++ kebab(name) ++ ": it never takes a single value");
     }
 
     const short: ?u8 = if (hasMeta(Owner, field, "short")) metaValue(Owner, field, "short") else null;
     if (std.mem.eql(u8, "help", name)) @compileError("--help is reserved for help: " ++ @typeName(Owner) ++ "." ++ field);
-    if (short != null and short.? == 'h') @compileError("-h is reserved for help: " ++ display);
+    if (short != null and short.? == 'h') @compileError("-h is reserved for help: --" ++ kebab(name));
 
     return .{
         .name = name,
@@ -280,12 +308,24 @@ pub fn spellingMatches(canonical: []const u8, text: []const u8) bool {
     return true;
 }
 
+fn sameSpelling(a: []const u8, b: []const u8) bool {
+    if (a.len != b.len) return false;
+    for (a, b) |ca, cb| {
+        if (ca != cb and !(isSeparator(ca) and isSeparator(cb))) return false;
+    }
+    return true;
+}
+
 fn isSeparator(c: u8) bool {
     return c == '-' or c == '_';
 }
 
 pub fn kebab(comptime name: []const u8) []const u8 {
     comptime {
+        const has_underscore = for (name) |c| {
+            if (c == '_') break true;
+        } else false;
+        if (!has_underscore) return name;
         var buf: [name.len]u8 = undefined;
         for (name, 0..) |c, i| buf[i] = if (c == '_') '-' else c;
         const final = buf;
@@ -338,7 +378,7 @@ pub fn Scope(comptime Hooks: type, comptime S: type) type {
 
 fn validateScope(comptime list: []const Spec) []const Spec {
     comptime {
-        @setEvalBranchQuota(1_000_000);
+        @setEvalBranchQuota(100_000);
         for (list, 0..) |a, i| {
             for (list[i + 1 ..]) |b| validatePair(a, b);
         }
@@ -395,6 +435,7 @@ pub fn Ptrs(comptime scopes: []const type) type {
 /// scope's `.rodata` lookup table, and dispatches `bind` by `(scope_idx, local_id)`.
 pub fn View(comptime Hooks: type, comptime scopes: []const type) type {
     return struct {
+        const validated: void = validateCross();
         const tables: [scopes.len][]const LookupEntry = buildTables();
 
         pub const resolver: scanner.Resolver = .{
@@ -403,8 +444,12 @@ pub fn View(comptime Hooks: type, comptime scopes: []const type) type {
         };
 
         pub fn validate() void {
+            _ = validated;
+        }
+
+        fn validateCross() void {
             comptime {
-                @setEvalBranchQuota(1_000_000);
+                @setEvalBranchQuota(100_000);
                 _ = isStrictKebab(Hooks);
                 for (scopes, 0..) |Sa, i| {
                     const sa = Scope(Hooks, Sa).all_specs;
@@ -420,7 +465,7 @@ pub fn View(comptime Hooks: type, comptime scopes: []const type) type {
 
         fn buildTables() [scopes.len][]const LookupEntry {
             comptime {
-                validate();
+                _ = validated;
                 var out: [scopes.len][]const LookupEntry = undefined;
                 for (scopes, 0..) |S, i| out[i] = &Scope(Hooks, S).lookup;
                 return out;
@@ -448,7 +493,7 @@ pub fn View(comptime Hooks: type, comptime scopes: []const type) type {
 }
 
 fn validatePair(comptime a: Spec, comptime b: Spec) void {
-    if (std.mem.eql(u8, kebab(a.name), kebab(b.name))) {
+    if (sameSpelling(a.name, b.name)) {
         @compileError("duplicate option " ++ a.displayName() ++ " in " ++ @typeName(a.Owner) ++ " and " ++ @typeName(b.Owner));
     }
     if (a.short != null and b.short != null and a.short.? == b.short.?) {
@@ -461,7 +506,9 @@ fn validatePair(comptime a: Spec, comptime b: Spec) void {
 
 /// `--no-<b>` would be ambiguous: `a` is spelled `no_<b>` and `b` can be negated.
 fn negates(comptime a: Spec, comptime b: Spec) bool {
-    return b.negatable and std.mem.eql(u8, "no-" ++ kebab(b.name), kebab(a.name));
+    return b.negatable and a.name.len == b.name.len + 3 and
+        a.name[0] == 'n' and a.name[1] == 'o' and isSeparator(a.name[2]) and
+        sameSpelling(b.name, a.name[3..]);
 }
 
 fn fieldPtr(comptime s: Spec, root: anytype) *s.Field() {
@@ -521,7 +568,7 @@ fn bindValue(comptime Hooks: type, comptime s: Spec, ptr: *s.Field(), value: ?[]
 /// Default of an option as seen from its option struct: a parent's default wins over the
 /// nested struct's own field default.
 pub fn defaultOf(comptime Root: type, comptime s: Spec) ?s.Field() {
-    return pathDefault(Root, s.parents ++ .{s.field});
+    return fieldDefault(Root, s.parents, s.field);
 }
 
 fn PathType(comptime T: type, comptime path: []const []const u8) type {
@@ -529,17 +576,23 @@ fn PathType(comptime T: type, comptime path: []const []const u8) type {
     return PathType(@FieldType(T, path[0]), path[1..]);
 }
 
-fn pathDefault(comptime T: type, comptime path: []const []const u8) ?PathType(T, path) {
-    const F = @FieldType(T, path[0]);
-    const info = @typeInfo(T).@"struct";
-    inline for (info.field_names, info.field_attrs) |field_name, attrs| {
-        if (comptime std.mem.eql(u8, field_name, path[0])) {
-            if (comptime attrs.defaultValue(F)) |def| return pathValue(F, def, path[1..]);
-            if (path.len == 1) return null;
-            return pathDefault(F, path[1..]);
+fn fieldDefault(comptime T: type, comptime parents: []const []const u8, comptime field: []const u8) ?@FieldType(PathType(T, parents), field) {
+    comptime {
+        const name = if (parents.len > 0) parents[0] else field;
+        const F = @FieldType(T, name);
+        const info = @typeInfo(T).@"struct";
+        for (info.field_names, info.field_attrs) |field_name, attrs| {
+            if (std.mem.eql(u8, field_name, name)) {
+                if (attrs.defaultValue(F)) |def| {
+                    if (parents.len == 0) return def;
+                    return @field(pathValue(F, def, parents[1..]), field);
+                }
+                if (parents.len == 0) return null;
+                return fieldDefault(F, parents[1..], field);
+            }
         }
+        unreachable;
     }
-    unreachable;
 }
 
 fn pathValue(comptime T: type, comptime value: T, comptime path: []const []const u8) PathType(T, path) {
@@ -573,6 +626,13 @@ pub fn parseValue(comptime T: type, comptime Hooks: type, text: []const u8) Pars
     }
 }
 
+fn hasSeparator(text: []const u8) bool {
+    for (text) |c| {
+        if (isSeparator(c)) return true;
+    }
+    return false;
+}
+
 /// Enum tags match exactly or in kebab form (`high_performance` or `high-performance`),
 /// matching kdl.zig's default field-name rule.
 fn parseEnum(comptime T: type, text: []const u8) ?T {
@@ -580,13 +640,19 @@ fn parseEnum(comptime T: type, text: []const u8) ?T {
     const Entry = struct { name: []const u8, value: T };
     const entries = comptime blk: {
         const names = @typeInfo(T).@"enum".field_names;
-        var out: []const Entry = &.{};
+        var count: usize = 0;
         for (names) |tag| {
-            if (std.mem.indexOfAny(u8, tag, "_-") != null) {
-                out = out ++ &[_]Entry{.{ .name = kebab(tag), .value = @field(T, tag) }};
+            if (hasSeparator(tag)) count += 1;
+        }
+        var buf: [count]Entry = undefined;
+        var i: usize = 0;
+        for (names) |tag| {
+            if (hasSeparator(tag)) {
+                buf[i] = .{ .name = kebab(tag), .value = @field(T, tag) };
+                i += 1;
             }
         }
-        break :blk out;
+        break :blk buf;
     };
     for (entries) |e| {
         if (spellingMatches(e.name, text)) return e.value;

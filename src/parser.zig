@@ -136,6 +136,7 @@ pub fn parseLevel(
 ) ParseError!Found(commands) {
     const V = options.View(Hooks, scopes);
     const has_commands = comptime commandNames(commands).len > 0;
+    const Union = if (has_commands) CommandUnion(commands) else void;
 
     while (sc.next(V.resolver)) |token| switch (token) {
         .help => return ParseError.Help,
@@ -150,7 +151,7 @@ pub fn parseLevel(
                     if (diag) |d| d.pushCommand(p.value);
                     const command = try parseCommand(Hooks, scopes, @field(commands, name), ptrs, sc, positionals, diag);
                     return .{
-                        .command = @unionInit(CommandUnion(commands), name, command),
+                        .command = @unionInit(Union, name, command),
                         .name = p.value,
                         .index = p.index,
                     };

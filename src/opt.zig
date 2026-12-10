@@ -2002,3 +2002,101 @@ test "CommandParser help shares global options section across commands with equa
         \\
     , w.buffered());
 }
+
+test "large command tree with mixed option types validates and renders help cleanly" {
+    const Level = enum { debug, info, warn, err_high };
+    const Net = struct {
+        host: []const u8 = "127.0.0.1",
+        port: u16 = 8080,
+        tls: bool = false,
+        timeout_ms: ?u32 = null,
+    };
+    const Global = struct {
+        verbose: bool = false,
+        quiet: bool = false,
+        color: bool = true,
+        dry_run: bool = false,
+        strict: ?bool = null,
+        log_level: Level = .info,
+        config: ?[]const u8 = null,
+        workers: u16 = 4,
+        ratio: f32 = 0.5,
+        tags: Multi([]const u8, 8) = .{},
+        not_color: bool = false,
+        nocolor: bool = false,
+        net: Net = .{},
+        opt_01: u32 = 1,
+        opt_02: u32 = 2,
+        opt_03: u32 = 3,
+        opt_04: u32 = 4,
+        opt_05: u32 = 5,
+        opt_06: u32 = 6,
+        opt_07: u32 = 7,
+        opt_08: u32 = 8,
+        opt_09: u32 = 9,
+        opt_10: u32 = 10,
+        opt_11: bool = false,
+        opt_12: bool = false,
+        opt_13: bool = false,
+        opt_14: bool = false,
+        opt_15: bool = false,
+        opt_16: ?u32 = null,
+        opt_17: ?u32 = null,
+        opt_18: ?u32 = null,
+        opt_19: ?u32 = null,
+        opt_20: ?u32 = null,
+    };
+    const Cmd = struct {
+        target: []const u8 = "all",
+        force: bool = false,
+        jobs: u8 = 2,
+        include: Multi([]const u8, 4) = .{},
+        pub const about = .{ .desc = "Run subcommand" };
+    };
+    const Cli = CommandParser(.{
+        .name = "bigapp",
+        .global = Global,
+        .commands = .{
+            .cmd_01 = Cmd,
+            .cmd_02 = Cmd,
+            .cmd_03 = Cmd,
+            .cmd_04 = Cmd,
+            .cmd_05 = Cmd,
+            .cmd_06 = Cmd,
+            .cmd_07 = Cmd,
+            .cmd_08 = Cmd,
+            .cmd_09 = Cmd,
+            .cmd_10 = Cmd,
+            .cmd_11 = Cmd,
+            .cmd_12 = Cmd,
+            .group = .{
+                .options = struct { group_flag: bool = false },
+                .commands = .{
+                    .sub_a = Cmd,
+                    .sub_b = Cmd,
+                },
+            },
+        },
+    });
+
+    var pos: [4][]const u8 = undefined;
+    const r = try parseCli(Cli, &.{ "--no-color", "--net-port", "9000", "--log-level", "err-high", "group", "sub-a", "--jobs", "8" }, &pos);
+    try std.testing.expect(!r.global.color);
+    try std.testing.expectEqual(@as(u16, 9000), r.global.net.port);
+    try std.testing.expectEqual(Level.err_high, r.global.log_level);
+    try std.testing.expectEqual(@as(u8, 8), r.command.group.command.sub_a.jobs);
+
+    var buf: [4096]u8 = undefined;
+    var w = std.Io.Writer.fixed(&buf);
+    try Cli.printUsage(&.{}, &w);
+    try std.testing.expect(std.mem.indexOf(u8, w.buffered(), "Usage: bigapp <command> [options]\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, w.buffered(), "  cmd-12") != null);
+    try std.testing.expect(std.mem.indexOf(u8, w.buffered(), "--net-port <u16>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, w.buffered(), "(default: 8080)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, w.buffered(), "(default: false)") == null);
+
+    w = std.Io.Writer.fixed(&buf);
+    try Cli.printUsage(&.{ "group", "sub-a" }, &w);
+    try std.testing.expect(std.mem.indexOf(u8, w.buffered(), "Usage: bigapp group sub-a [options]\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, w.buffered(), "--jobs <u8>") != null);
+}

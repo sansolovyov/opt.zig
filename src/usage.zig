@@ -17,7 +17,7 @@ const min_option_width = 28;
 /// and `printUsageScopes`.
 pub fn scopesHelp(comptime scopes: []const type, comptime Hooks: type) []const u8 {
     comptime {
-        @setEvalBranchQuota(1_000_000);
+        @setEvalBranchQuota(100_000);
         options.View(Hooks, scopes).validate();
         var out: []const u8 = "";
         if (scopes.len > 0 and @hasDecl(scopes[0], "about")) {
@@ -31,10 +31,17 @@ pub fn scopesHelp(comptime scopes: []const type, comptime Hooks: type) []const u
             }
             if (@hasField(@TypeOf(about), "usage")) out = out ++ about.usage ++ "\n";
         }
-        var entries: []const Entry = &.{};
-        for (scopes) |S| entries = entries ++ optionEntries(S, Hooks);
-        entries = entries ++ &[_]Entry{help_entry};
-        return out ++ "Options:\n" ++ table(entries, optionWidth(entries));
+        var total_entries: usize = 1;
+        for (scopes) |S| total_entries += optionEntries(S, Hooks).len;
+        var entries: [total_entries]Entry = undefined;
+        var pos: usize = 0;
+        for (scopes) |S| {
+            const slice = optionEntries(S, Hooks);
+            @memcpy(entries[pos..][0..slice.len], slice);
+            pos += slice.len;
+        }
+        entries[pos] = help_entry;
+        return out ++ "Options:\n" ++ table(&entries, optionWidth(&entries));
     }
 }
 
@@ -54,7 +61,7 @@ pub const CommandHelp = struct {
 /// Help text for the command at `path` (canonical field names; empty for the root).
 pub fn commandHelp(comptime spec: anytype, comptime Hooks: type, comptime path: []const []const u8) CommandHelp {
     comptime {
-        @setEvalBranchQuota(1_000_000);
+        @setEvalBranchQuota(100_000);
         const node = walk(spec.commands, path, 1, .{
             .scopes = &.{spec.global},
             .depths = &.{0},
@@ -65,9 +72,7 @@ pub fn commandHelp(comptime spec: anytype, comptime Hooks: type, comptime path: 
 
         var local: []const u8 = "";
         if (@hasField(@TypeOf(spec), "name")) {
-            local = local ++ "Usage: " ++ spec.name;
-            for (path) |segment| local = local ++ " " ++ options.kebab(segment);
-            local = local ++ (if (node.commands != null) " <command>" else "") ++ " [options]\n\n";
+            local = local ++ usageLine(spec.name, path, node.commands != null);
         }
         if (node.desc) |d| local = local ++ d ++ "\n\n";
         if (node.commands) |commands| {
@@ -75,9 +80,8 @@ pub fn commandHelp(comptime spec: anytype, comptime Hooks: type, comptime path: 
         }
 
         // One width for all option tables so their help columns line up.
-        var all: []const Entry = &.{help_entry};
-        for (scopes) |S| all = all ++ optionEntries(S, Hooks);
-        const width = optionWidth(all);
+        var width: usize = optionWidth(&.{help_entry});
+        for (scopes) |S| width = @max(width, optionWidth(optionEntries(S, Hooks)));
 
         // The command's own options first; global options (and help) live in `.global`.
         var i = scopes.len;
@@ -94,11 +98,36 @@ pub fn commandHelp(comptime spec: anytype, comptime Hooks: type, comptime path: 
     }
 }
 
+fn usageLine(comptime name: []const u8, comptime path: []const []const u8, comptime has_commands: bool) []const u8 {
+    const prefix = "Usage: ";
+    const suffix = if (has_commands) " <command> [options]\n\n" else " [options]\n\n";
+    var total: usize = prefix.len + name.len + suffix.len;
+    for (path) |segment| total += 1 + segment.len;
+    var buf: [total]u8 = @splat(' ');
+    var pos: usize = 0;
+    @memcpy(buf[pos..][0..prefix.len], prefix);
+    pos += prefix.len;
+    @memcpy(buf[pos..][0..name.len], name);
+    pos += name.len;
+    for (path) |segment| {
+        const seg = options.kebab(segment);
+        pos += 1;
+        @memcpy(buf[pos..][0..seg.len], seg);
+        pos += seg.len;
+    }
+    @memcpy(buf[pos..][0..suffix.len], suffix);
+    const final = buf;
+    return &final;
+}
+
 fn globalSection(comptime Global: type, comptime Hooks: type, comptime width: usize) []const u8 {
     comptime {
-        @setEvalBranchQuota(1_000_000);
-        const entries = optionEntries(Global, Hooks) ++ &[_]Entry{help_entry};
-        return "Global options:\n" ++ table(entries, width);
+        @setEvalBranchQuota(100_000);
+        const global_entries = optionEntries(Global, Hooks);
+        var entries: [global_entries.len + 1]Entry = undefined;
+        @memcpy(entries[0..global_entries.len], global_entries);
+        entries[global_entries.len] = help_entry;
+        return "Global options:\n" ++ table(&entries, width);
     }
 }
 
@@ -115,11 +144,14 @@ const Node = struct {
 fn walk(comptime commands: anytype, comptime path: []const []const u8, comptime depth: usize, comptime here: Node) Node {
     if (path.len == 0) {
         var node = here;
-        node.commands = &.{};
-        for (parser.commandNames(commands)) |name| {
+        const names = parser.commandNames(commands);
+        var cmds: [names.len]Entry = undefined;
+        for (names, 0..) |name, i| {
             const Opts = parser.NodeOptions(@field(commands, name));
-            node.commands = node.commands.? ++ &[_]Entry{.{ .left = options.kebab(name), .right = aboutDesc(Opts) orelse "" }};
+            cmds[i] = .{ .left = options.kebab(name), .right = aboutDesc(Opts) orelse "" };
         }
+        const final = cmds;
+        node.commands = &final;
         return node;
     }
     const child = @field(commands, path[0]);
@@ -136,9 +168,18 @@ fn walk(comptime commands: anytype, comptime path: []const []const u8, comptime 
 fn scopeLabel(comptime path: []const []const u8, comptime depth: usize) []const u8 {
     if (depth == 0) return "Global options";
     if (depth == path.len) return "Options";
-    var label: []const u8 = "";
-    for (path[0..depth]) |segment| label = label ++ options.kebab(segment) ++ " ";
-    return label ++ "options";
+    var total: usize = "options".len;
+    for (path[0..depth]) |segment| total += segment.len + 1;
+    var buf: [total]u8 = @splat(' ');
+    var pos: usize = 0;
+    for (path[0..depth]) |segment| {
+        const seg = options.kebab(segment);
+        @memcpy(buf[pos..][0..seg.len], seg);
+        pos += seg.len + 1;
+    }
+    @memcpy(buf[pos..][0.."options".len], "options");
+    const final = buf;
+    return &final;
 }
 
 fn aboutDesc(comptime T: type) ?[]const u8 {
@@ -147,20 +188,37 @@ fn aboutDesc(comptime T: type) ?[]const u8 {
     return T.about.desc;
 }
 
-fn optionEntries(comptime T: type, comptime Hooks: type) []const Entry {
-    var out: []const Entry = &.{};
-    for (options.specs(T, Hooks)) |s| {
-        var left: []const u8 = if (s.short) |c| "-" ++ [_]u8{c} ++ ", " else "    ";
-        left = left ++ s.displayName();
-        if (s.mode != .none) left = left ++ " <" ++ typeName(s.Value, Hooks) ++ ">";
+fn ScopeEntries(comptime T: type, comptime Hooks: type) type {
+    return struct {
+        const all_specs = options.Scope(Hooks, T).all_specs;
+        pub const entries: [all_specs.len]Entry = build();
 
-        var right: []const u8 = s.help orelse "";
-        if (defaultText(T, s)) |def| {
-            right = right ++ (if (right.len > 0) " " else "") ++ "(default: " ++ def ++ ")";
+        fn build() [all_specs.len]Entry {
+            comptime {
+                @setEvalBranchQuota(100_000);
+                var buf: [all_specs.len]Entry = undefined;
+                for (all_specs, 0..) |s, i| {
+                    const left = blk: {
+                        const prefix: []const u8 = if (s.short) |c| "-" ++ [_]u8{c} ++ ", " else "    ";
+                        const name = s.displayName();
+                        if (s.mode == .none) break :blk prefix ++ name;
+                        break :blk prefix ++ name ++ " <" ++ typeName(s.Value, Hooks) ++ ">";
+                    };
+                    const right = blk: {
+                        const help = s.help orelse "";
+                        const def = defaultText(T, s) orelse break :blk help;
+                        break :blk if (help.len > 0) help ++ " (default: " ++ def ++ ")" else "(default: " ++ def ++ ")";
+                    };
+                    buf[i] = .{ .left = left, .right = right };
+                }
+                return buf;
+            }
         }
-        out = out ++ &[_]Entry{.{ .left = left, .right = right }};
-    }
-    return out;
+    };
+}
+
+fn optionEntries(comptime T: type, comptime Hooks: type) []const Entry {
+    return &ScopeEntries(T, Hooks).entries;
 }
 
 fn typeName(comptime T: type, comptime Hooks: type) []const u8 {
@@ -184,11 +242,10 @@ fn shortTypeName(comptime T: type) []const u8 {
 
 fn defaultText(comptime Root: type, comptime s: options.Spec) ?[]const u8 {
     const F = s.Field();
-    const def = options.defaultOf(Root, s) orelse return null;
-    if (F == []const u8) return def;
+    if (F == []const u8) return options.defaultOf(Root, s);
     return switch (@typeInfo(F)) {
-        .int, .float => std.fmt.comptimePrint("{d}", .{def}),
-        .@"enum" => @tagName(def),
+        .int, .float => if (options.defaultOf(Root, s)) |def| std.fmt.comptimePrint("{d}", .{def}) else null,
+        .@"enum" => if (options.defaultOf(Root, s)) |def| @tagName(def) else null,
         // Flags, optionals, lists, and custom scalars have no useful default text.
         else => null,
     };
@@ -206,17 +263,26 @@ fn commandWidth(comptime entries: []const Entry) usize {
     return width;
 }
 
-fn spaces(comptime n: usize) []const u8 {
-    const buf: [n]u8 = @splat(' ');
-    return &buf;
-}
-
 fn table(comptime entries: []const Entry, comptime width: usize) []const u8 {
-    var out: []const u8 = "";
-    for (entries) |e| {
-        out = out ++ "  " ++ e.left;
-        if (e.right.len > 0) out = out ++ spaces(width - e.left.len) ++ e.right;
-        out = out ++ "\n";
+    comptime {
+        var total: usize = 0;
+        for (entries) |e| {
+            total += 2 + (if (e.right.len > 0) width + e.right.len else e.left.len) + 1;
+        }
+        var buf: [total]u8 = @splat(' ');
+        var pos: usize = 0;
+        for (entries) |e| {
+            @memcpy(buf[pos + 2 ..][0..e.left.len], e.left);
+            if (e.right.len > 0) {
+                @memcpy(buf[pos + 2 + width ..][0..e.right.len], e.right);
+                pos += 2 + width + e.right.len;
+            } else {
+                pos += 2 + e.left.len;
+            }
+            buf[pos] = '\n';
+            pos += 1;
+        }
+        const final = buf;
+        return &final;
     }
-    return out;
 }
