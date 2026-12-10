@@ -2439,3 +2439,180 @@ test "CommandParser hash lookup and Multi default initialization in subcommands"
     try std.testing.expectError(error.UnknownCommand, StrictCli.parse(&g, &.{"run_job"}, &pos, &diag));
     try std.testing.expectEqualStrings("run_job", diag.value.?);
 }
+
+test "large 300-option struct with shared section prefixes scales across parse, scopesHelp, and commandHelp" {
+    const Mode = enum { auto, low_latency, high_quality };
+
+    // 24 options per leaf section.
+    const LeafCluster = struct {
+        ch_01: u32 = 1,
+        ch_02: u32 = 2,
+        ch_03: u32 = 3,
+        ch_04: u32 = 4,
+        ch_05: u32 = 5,
+        ch_06: u32 = 6,
+        ch_07: u32 = 7,
+        ch_08: u32 = 8,
+        ch_09: u32 = 9,
+        ch_10: u32 = 10,
+        ch_11: u32 = 11,
+        ch_12: u32 = 12,
+        ch_13: u32 = 13,
+        ch_14: u32 = 14,
+        ch_15: u32 = 15,
+        ch_16: u32 = 16,
+        enabled: bool = false,
+        keep_alive: bool = true,
+        no_jitter: bool = false,
+        limit_kbps: ?u32 = null,
+        label: ?[]const u8 = null,
+        mode: Mode = .auto,
+        gain: f32 = 1.25,
+        tags: Multi([]const u8, 4) = .{},
+    };
+
+    // 4 * 24 = 96 options per pipeline stage.
+    const Pipeline = struct {
+        ingest: LeafCluster = .{},
+        encode: LeafCluster = .{},
+        transport: LeafCluster = .{},
+        archive: LeafCluster = .{},
+    };
+
+    // 3 * 96 + 12 = 300 options sharing `stream_*` prefixes and leaf suffixes.
+    const LargeGlobal = struct {
+        verbose: bool = false,
+        quiet: bool = false,
+        dry_run: bool = false,
+        no_banner: bool = false,
+        port: u16 = 7000,
+        workers: u16 = 4,
+        bind_host: []const u8 = "0.0.0.0",
+        config_path: ?[]const u8 = null,
+        retry_limit: u32 = 5,
+        flush_ms: u32 = 250,
+        metrics_port: u16 = 9100,
+        audit_log: bool = false,
+        stream_primary: Pipeline = .{},
+        stream_backup: Pipeline = .{},
+        stream_diagnostic: Pipeline = .{},
+
+        pub const meta = .{
+            .verbose = .{ .short = 'v', .help = "Enable verbose logging" },
+            .quiet = .{ .short = 'q', .help = "Quiet mode" },
+            .dry_run = .{ .short = 'n', .help = "Dry run" },
+            .port = .{ .short = 'p', .help = "Listen port" },
+            .workers = .{ .short = 'w', .help = "Worker count" },
+        };
+        pub const about = .{
+            .name = "megadaemon",
+            .desc = "High-channel streaming service",
+        };
+    };
+
+    const ExtraScope = struct {
+        extra_alpha: u32 = 11,
+        extra_beta: bool = false,
+        extra_no_sync: bool = false,
+        extra_target: []const u8 = "edge",
+
+        pub const meta = .{
+            .extra_beta = .{ .short = 'b', .help = "Beta toggle" },
+        };
+    };
+
+    const SubRun = struct {
+        sub_workers: u8 = 8,
+        sub_force: bool = false,
+        pub const meta = .{
+            .sub_force = .{ .short = 'f', .help = "Force execution" },
+        };
+        pub const about = .{ .desc = "Run pipeline" };
+    };
+
+    try std.testing.expectEqual(@as(usize, 300), options.Scope(NoHooks, LargeGlobal).all_specs.len);
+
+    // 1. Direct `parse` + `parseScopes` (304 options across 2 scopes) with shared prefixes/suffixes.
+    var large: LargeGlobal = .{};
+    var extra: ExtraScope = .{};
+    var pos: [4][]const u8 = undefined;
+    var diag: Diagnostics = .{};
+    const rest = try parseScopes(
+        &.{ LargeGlobal, ExtraScope },
+        .{ &large, &extra },
+        &.{
+            "-vp",
+            "8443",
+            "--no-banner",
+            "--stream-primary-ingest-ch-01",
+            "101",
+            "--stream-backup-encode-ch-16=216",
+            "--no-stream-diagnostic-archive-keep-alive",
+            "--stream-diagnostic-transport-no-jitter",
+            "--stream_backup_transport_mode",
+            "low-latency",
+            "--stream-primary-archive-tags=t1",
+            "-b",
+            "--extra-no-sync",
+            "input.raw",
+        },
+        &pos,
+        &diag,
+    );
+    try std.testing.expect(large.verbose);
+    try std.testing.expectEqual(@as(u16, 8443), large.port);
+    try std.testing.expect(large.no_banner);
+    try std.testing.expectEqual(@as(u32, 101), large.stream_primary.ingest.ch_01);
+    try std.testing.expectEqual(@as(u32, 216), large.stream_backup.encode.ch_16);
+    try std.testing.expect(!large.stream_diagnostic.archive.keep_alive);
+    try std.testing.expect(large.stream_diagnostic.transport.no_jitter);
+    try std.testing.expectEqual(Mode.low_latency, large.stream_backup.transport.mode);
+    try std.testing.expectEqualStrings("t1", large.stream_primary.archive.tags.constSlice()[0]);
+    try std.testing.expect(extra.extra_beta);
+    try std.testing.expect(extra.extra_no_sync);
+    try std.testing.expectEqual(@as(usize, 1), rest.len);
+    try std.testing.expectEqualStrings("input.raw", rest[0]);
+
+    // 2. `scopesHelp` / `printUsageScopes` over 304 options.
+    var help_buf: [65536]u8 = undefined;
+    var w = std.Io.Writer.fixed(&help_buf);
+    try printUsageScopes(&.{ LargeGlobal, ExtraScope }, &w);
+    const scopes_out = w.buffered();
+    try std.testing.expect(std.mem.indexOf(u8, scopes_out, "megadaemon - High-channel streaming service\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, scopes_out, "--stream-primary-ingest-ch-01 <u32>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, scopes_out, "--stream-diagnostic-archive-ch-16 <u32>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, scopes_out, "(default: 16)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, scopes_out, "-b, --extra-beta") != null);
+
+    // 3. `CommandParser` (`validateTree`, `parse`, and `commandHelp` / `printUsage`) with 300 global options.
+    const Cli = CommandParser(.{
+        .global = LargeGlobal,
+        .commands = .{
+            .run = SubRun,
+            .check = struct { strict_check: bool = false },
+        },
+    });
+
+    var cmd_global: LargeGlobal = .{};
+    const cmd_res = try Cli.parse(
+        &cmd_global,
+        &.{ "--stream-backup-ingest-ch-08", "808", "run", "-f", "--sub-workers", "12", "--no-stream-primary-encode-keep-alive" },
+        &pos,
+        &diag,
+    );
+    try std.testing.expectEqual(@as(u32, 808), cmd_global.stream_backup.ingest.ch_08);
+    try std.testing.expect(!cmd_global.stream_primary.encode.keep_alive);
+    try std.testing.expect(cmd_res.command.run.sub_force);
+    try std.testing.expectEqual(@as(u8, 12), cmd_res.command.run.sub_workers);
+
+    w = std.Io.Writer.fixed(&help_buf);
+    try Cli.printUsage(&.{}, &w);
+    try std.testing.expect(std.mem.indexOf(u8, w.buffered(), "Usage: megadaemon <command> [options]\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, w.buffered(), "--stream-diagnostic-archive-gain <f32>") != null);
+
+    w = std.Io.Writer.fixed(&help_buf);
+    try Cli.printUsage(&.{"run"}, &w);
+    try std.testing.expect(std.mem.indexOf(u8, w.buffered(), "Usage: megadaemon run [options]\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, w.buffered(), "-f, --sub-force") != null);
+    try std.testing.expect(std.mem.indexOf(u8, w.buffered(), "--stream-primary-ingest-ch-01 <u32>") != null);
+}

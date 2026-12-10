@@ -17,7 +17,7 @@ const min_option_width = 28;
 /// and `printUsageScopes`.
 pub fn scopesHelp(comptime scopes: []const type, comptime Hooks: type) []const u8 {
     comptime {
-        @setEvalBranchQuota(100_000);
+        @setEvalBranchQuota(options.evalQuota(scopes.len));
         options.View(Hooks, scopes).validate();
         var out: []const u8 = "";
         if (scopes.len > 0) {
@@ -34,6 +34,7 @@ pub fn scopesHelp(comptime scopes: []const type, comptime Hooks: type) []const u
         }
         var total_entries: usize = 1;
         for (scopes) |S| total_entries += optionEntries(S, Hooks).len;
+        @setEvalBranchQuota(options.evalQuota(total_entries));
         var entries: [total_entries]Entry = undefined;
         var pos: usize = 0;
         for (scopes) |S| {
@@ -62,7 +63,7 @@ pub const CommandHelp = struct {
 /// Help text for the command at `path` (canonical field names; empty for the root).
 pub fn commandHelp(comptime spec: anytype, comptime Hooks: type, comptime path: []const []const u8) CommandHelp {
     comptime {
-        @setEvalBranchQuota(100_000);
+        @setEvalBranchQuota(options.evalQuota(path.len));
         const node = walk(spec.commands, path, .{
             .desc = if (@hasField(@TypeOf(spec), "desc")) spec.desc else aboutField(spec.global, "desc"),
         });
@@ -79,9 +80,11 @@ pub fn commandHelp(comptime spec: anytype, comptime Hooks: type, comptime path: 
 
         // One width for all option tables so their help columns line up.
         const local_entries: []const Entry = if (node.opts) |Opts| optionEntries(Opts, Hooks) else &.{};
+        const global_entries: []const Entry = optionEntries(spec.global, Hooks);
+        @setEvalBranchQuota(options.evalQuota(local_entries.len + global_entries.len));
         const width = @max(
             optionWidth(&.{help_entry}),
-            @max(optionWidth(optionEntries(spec.global, Hooks)), optionWidth(local_entries)),
+            @max(optionWidth(global_entries), optionWidth(local_entries)),
         );
 
         // The command's own options first; global options (and help) live in `.global`.
@@ -119,8 +122,8 @@ fn usageLine(comptime name: []const u8, comptime path: []const []const u8, compt
 
 fn globalSection(comptime Global: type, comptime Hooks: type, comptime width: usize) []const u8 {
     comptime {
-        @setEvalBranchQuota(100_000);
         const global_entries = optionEntries(Global, Hooks);
+        @setEvalBranchQuota(options.evalQuota(global_entries.len));
         var entries: [global_entries.len + 1]Entry = undefined;
         @memcpy(entries[0..global_entries.len], global_entries);
         entries[global_entries.len] = help_entry;
@@ -173,7 +176,7 @@ fn ScopeEntries(comptime T: type, comptime Hooks: type) type {
 
         fn build() [all_specs.len]Entry {
             comptime {
-                @setEvalBranchQuota(100_000);
+                @setEvalBranchQuota(options.evalQuota(all_specs.len));
                 var buf: [all_specs.len]Entry = undefined;
                 for (all_specs, 0..) |s, i| {
                     const left = blk: {
@@ -246,6 +249,7 @@ fn commandWidth(comptime entries: []const Entry) usize {
 
 fn table(comptime entries: []const Entry, comptime width: usize) []const u8 {
     comptime {
+        @setEvalBranchQuota(options.evalQuota(entries.len));
         var total: usize = 0;
         for (entries) |e| {
             total += 2 + (if (e.right.len > 0) width + e.right.len else e.left.len) + 1;

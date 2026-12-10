@@ -32,6 +32,7 @@ pub fn commandNames(comptime commands: anytype) []const []const u8 {
 
 pub fn CommandUnion(comptime commands: anytype) type {
     const names = commandNames(commands);
+    @setEvalBranchQuota(options.evalQuota(names.len));
     comptime var types: [names.len]type = undefined;
     inline for (names, 0..) |name, i| types[i] = Payload(@field(commands, name));
     return @Union(.auto, std.meta.FieldEnum(@TypeOf(commands)), names, &types, &@splat(.{}));
@@ -110,6 +111,65 @@ fn validateBranch(comptime name: []const u8, comptime node: anytype) void {
     }
 }
 
+fn cmdLess(canonicals: []const []const u8, a_idx: usize, b_idx: usize) bool {
+    return switch (std.mem.order(u8, canonicals[a_idx], canonicals[b_idx])) {
+        .lt => true,
+        .gt => false,
+        .eq => a_idx < b_idx,
+    };
+}
+
+fn siftDownCommands(canonicals: []const []const u8, order: []usize, root_in: usize, end: usize) void {
+    var root = root_in;
+    while (root * 2 + 1 < end) {
+        const left = root * 2 + 1;
+        var swap_idx = root;
+        if (cmdLess(canonicals, order[swap_idx], order[left])) {
+            swap_idx = left;
+        }
+        if (left + 1 < end and cmdLess(canonicals, order[swap_idx], order[left + 1])) {
+            swap_idx = left + 1;
+        }
+        if (swap_idx == root) return;
+        std.mem.swap(usize, &order[root], &order[swap_idx]);
+        root = swap_idx;
+    }
+}
+
+fn validateCommandNamesDisjoint(comptime names: []const []const u8) void {
+    comptime {
+        const n = names.len;
+        @setEvalBranchQuota(options.evalQuota(n));
+        var canonicals: [n][]const u8 = undefined;
+        for (names, 0..) |name, i| {
+            validateCommandName(name);
+            canonicals[i] = options.kebab(name);
+        }
+        if (n <= 1) return;
+
+        var order: [n]usize = undefined;
+        for (0..n) |i| order[i] = i;
+
+        var start: usize = n / 2;
+        while (start > 0) {
+            start -= 1;
+            siftDownCommands(&canonicals, &order, start, n);
+        }
+        var end: usize = n;
+        while (end > 1) {
+            end -= 1;
+            std.mem.swap(usize, &order[0], &order[end]);
+            siftDownCommands(&canonicals, &order, 0, end);
+        }
+
+        for (order[0 .. n - 1], order[1..n]) |ia, ib| {
+            if (std.mem.eql(u8, canonicals[ia], canonicals[ib])) {
+                @compileError("duplicate command '" ++ canonicals[ia] ++ "'");
+            }
+        }
+    }
+}
+
 fn validateCommands(comptime Hooks: type, comptime Global: type, comptime commands: anytype, comptime depth: usize) void {
     if (@typeInfo(@TypeOf(commands)) != .@"struct") {
         @compileError("commands must be a struct");
@@ -121,13 +181,9 @@ fn validateCommands(comptime Hooks: type, comptime Global: type, comptime comman
     if (depth >= Diagnostics.max_command_depth) {
         @compileError("command tree deeper than " ++ std.fmt.comptimePrint("{d}", .{Diagnostics.max_command_depth}));
     }
-    inline for (names, 0..) |name, i| {
-        validateCommandName(name);
-        for (names[i + 1 ..]) |other| {
-            if (options.sameSpelling(name, other)) {
-                @compileError("duplicate command '" ++ options.kebab(name) ++ "'");
-            }
-        }
+    @setEvalBranchQuota(options.evalQuota(names.len));
+    validateCommandNamesDisjoint(names);
+    for (names) |name| {
         const node = @field(commands, name);
         if (comptime isBranch(node)) validateBranch(name, node);
         options.View(Hooks, &.{ Global, NodeOptions(node) }).validate();
@@ -203,6 +259,7 @@ pub fn CommandLookup(comptime Hooks: type, comptime commands: anytype) type {
 
         fn buildEntries() []const scanner.LongSlot {
             comptime {
+                @setEvalBranchQuota(options.evalQuota(names.len));
                 var buf: [names.len]scanner.LongSlot = undefined;
                 for (names, 0..) |name, idx| {
                     buf[idx] = .{
@@ -247,10 +304,10 @@ pub inline fn parseLevel(
     diag: ?*Diagnostics,
     out_command: OutCommand(commands),
 ) ParseError!LevelResult(commands) {
-    comptime @setEvalBranchQuota(20_000);
     const V = options.View(Hooks, scopes);
     V.validate();
     const names = comptime commandNames(commands);
+    comptime @setEvalBranchQuota(options.evalQuota(names.len));
     const has_commands = names.len > 0;
     const Union = if (has_commands) CommandUnion(commands) else void;
 
@@ -313,7 +370,9 @@ pub inline fn parseLevel(
 fn hasMultiField(comptime T: type) bool {
     if (@typeInfo(T) != .@"struct") return false;
     if (options.isMulti(T)) return true;
-    for (@typeInfo(T).@"struct".field_types) |F| {
+    const fields = @typeInfo(T).@"struct".field_types;
+    @setEvalBranchQuota(options.evalQuota(fields.len));
+    for (fields) |F| {
         if (hasMultiField(F)) return true;
     }
     return false;
@@ -329,6 +388,7 @@ inline fn initOptions(comptime T: type, ptr: *T) void {
 
 fn initOptionsFrom(comptime T: type, ptr: *T, comptime def: T) void {
     const info = @typeInfo(T).@"struct";
+    comptime @setEvalBranchQuota(options.evalQuota(info.field_names.len));
     inline for (info.field_names, info.field_types) |name, F| {
         if (comptime options.isMulti(F)) {
             const f_def = @field(def, name);

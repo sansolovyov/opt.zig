@@ -35,11 +35,18 @@ pub const Kind = enum {
     custom,
 };
 
+/// Comptime branch quota scaled to `count` items with a generous base floor.
+pub fn evalQuota(comptime count: usize) usize {
+    return @max(1_000_000, count *| 4_000);
+}
+
 /// Everything known about one option. Resolution, binding, help, and validation all read
 /// this; nothing else inspects option field types or `meta`.
 pub const Spec = struct {
     /// Flattened name in field form, e.g. "stream_thermal_bitrate".
     name: []const u8,
+    /// Kebab-normalized long name computed once, e.g. "stream-thermal-bitrate".
+    canonical: []const u8,
     short: ?u8,
     help: ?[]const u8,
     kind: Kind,
@@ -47,11 +54,13 @@ pub const Spec = struct {
     negatable: bool,
     /// Type parsed from one argv value: the scalar, the list item, or the field type for `.custom`.
     Value: type,
-    /// Section field names from the option struct down to `Owner`.
+    /// Section field names and struct indices from the option struct down to `Owner`.
     parents: []const []const u8,
+    parent_indices: []const usize,
     /// Struct type that declares the field (and its `meta`).
     Owner: type,
     field: []const u8,
+    field_index: usize,
 
     pub fn Field(comptime self: Spec) type {
         return @FieldType(self.Owner, self.field);
@@ -59,7 +68,7 @@ pub const Spec = struct {
 
     /// `--stream-thermal-bitrate`
     pub fn displayName(comptime self: Spec) []const u8 {
-        return "--" ++ kebab(self.name);
+        return "--" ++ self.canonical;
     }
 };
 
@@ -96,30 +105,34 @@ pub fn validateHooks(comptime Hooks: type) void {
 
 pub fn specs(comptime T: type, comptime Hooks: type) []const Spec {
     comptime {
-        @setEvalBranchQuota(100_000);
         if (@typeInfo(T) != .@"struct") @compileError("options must be a struct: " ++ @typeName(T));
+        @setEvalBranchQuota(evalQuota(@typeInfo(T).@"struct".field_names.len));
         validateHooks(Hooks);
-        const total = countSpecs(T, Hooks);
+        var visited_fields: usize = 0;
+        const total = countSpecs(T, Hooks, &visited_fields);
+        @setEvalBranchQuota(evalQuota(total));
         var buf: [total]Spec = undefined;
         var pos: usize = 0;
-        collectInto(T, Hooks, "", &.{}, &buf, &pos);
+        collectInto(T, Hooks, "", &.{}, &.{}, &buf, &pos);
         const final = buf;
         return &final;
     }
 }
 
-fn countSpecs(comptime T: type, comptime Hooks: type) usize {
+fn countSpecs(comptime T: type, comptime Hooks: type, comptime visited_fields: *usize) usize {
     comptime {
+        const info = @typeInfo(T).@"struct";
+        visited_fields.* += info.field_names.len;
+        @setEvalBranchQuota(evalQuota(visited_fields.*));
         validateMetaEntries(T);
         validateAbout(T);
         const meta_only = isMetaOnly(T);
         var total: usize = 0;
-        const info = @typeInfo(T).@"struct";
         for (info.field_names, info.field_types) |field_name, F| {
             if (isSkipped(T, field_name)) continue;
             if (meta_only and !hasMetaEntry(T, field_name)) continue;
             if (!hasMeta(T, field_name, "parse") and isSection(F, Hooks)) {
-                total += countSpecs(F, Hooks);
+                total += countSpecs(F, Hooks, visited_fields);
             } else {
                 total += 1;
             }
@@ -133,13 +146,14 @@ fn collectInto(
     comptime Hooks: type,
     comptime prefix: []const u8,
     comptime parents: []const []const u8,
+    comptime parent_indices: []const usize,
     comptime out: []Spec,
     comptime pos: *usize,
 ) void {
     comptime {
         const meta_only = isMetaOnly(T);
         const info = @typeInfo(T).@"struct";
-        for (info.field_names, info.field_types) |field_name, F| {
+        for (info.field_names, info.field_types, 0..) |field_name, F, field_idx| {
             if (isSkipped(T, field_name)) continue;
             if (meta_only and !hasMetaEntry(T, field_name)) continue;
 
@@ -157,14 +171,22 @@ fn collectInto(
                     validateOptionName(T, field_name, field_name);
                     break :blk prefix ++ field_name ++ "_";
                 };
-                collectInto(F, Hooks, section_prefix, parents ++ .{@as([]const u8, field_name)}, out, pos);
+                collectInto(
+                    F,
+                    Hooks,
+                    section_prefix,
+                    parents ++ .{@as([]const u8, field_name)},
+                    parent_indices ++ .{field_idx},
+                    out,
+                    pos,
+                );
             } else {
                 if (@typeInfo(F) == .optional and isSection(@typeInfo(F).optional.child, Hooks)) {
                     @compileError("optional nested option structs are not supported: " ++ @typeName(T) ++ "." ++ field_name);
                 }
                 const local_name = if (metaName(T, field_name)) |custom| custom else field_name;
                 validateOptionName(T, field_name, local_name);
-                out[pos.*] = makeSpec(T, Hooks, prefix ++ local_name, parents, field_name);
+                out[pos.*] = makeSpec(T, Hooks, prefix ++ local_name, parents, parent_indices, field_name, field_idx);
                 pos.* += 1;
             }
         }
@@ -253,7 +275,16 @@ fn validateOptionName(comptime Owner: type, comptime field_name: []const u8, com
     }
 }
 
-fn makeSpec(comptime Owner: type, comptime Hooks: type, comptime name: []const u8, comptime parents: []const []const u8, comptime field: []const u8) Spec {
+fn makeSpec(
+    comptime Owner: type,
+    comptime Hooks: type,
+    comptime name: []const u8,
+    comptime parents: []const []const u8,
+    comptime parent_indices: []const usize,
+    comptime field: []const u8,
+    comptime field_index: usize,
+) Spec {
+    const canonical = kebab(name);
     const F = @FieldType(Owner, field);
     const kind: Kind = if (hasMeta(Owner, field, "parse"))
         .custom
@@ -271,24 +302,25 @@ fn makeSpec(comptime Owner: type, comptime Hooks: type, comptime name: []const u
         .value => if (@typeInfo(F) == .optional) @typeInfo(F).optional.child else F,
     };
     if ((kind == .value or kind == .list) and !isScalar(Value, Hooks)) {
-        @compileError("unsupported option type " ++ @typeName(F) ++ " for --" ++ kebab(name) ++
+        @compileError("unsupported option type " ++ @typeName(F) ++ " for --" ++ canonical ++
             "; use meta .parse or declare it in hooks isScalar/decodeScalar");
     }
 
     const has_flag_value = hasMeta(Owner, field, "flag_value");
     if (has_flag_value and (kind == .flag or kind == .list)) {
-        @compileError("meta .flag_value is not allowed on --" ++ kebab(name) ++ ": it never takes a single value");
+        @compileError("meta .flag_value is not allowed on --" ++ canonical ++ ": it never takes a single value");
     }
 
     const short: ?u8 = if (hasMeta(Owner, field, "short")) metaValue(Owner, field, "short") else null;
-    if (std.mem.eql(u8, "help", name)) @compileError("--help is reserved for help: " ++ @typeName(Owner) ++ "." ++ field);
+    if (std.mem.eql(u8, "help", canonical)) @compileError("--help is reserved for help: " ++ @typeName(Owner) ++ "." ++ field);
     if (short) |c| {
-        if (c == 'h') @compileError("-h is reserved for help: --" ++ kebab(name));
-        if (c >= 128) @compileError("short option must be ASCII: --" ++ kebab(name));
+        if (c == 'h') @compileError("-h is reserved for help: --" ++ canonical);
+        if (c >= 128) @compileError("short option must be ASCII: --" ++ canonical);
     }
 
     return .{
         .name = name,
+        .canonical = canonical,
         .short = short,
         .help = if (hasMeta(Owner, field, "help")) metaValue(Owner, field, "help") else null,
         .kind = kind,
@@ -296,8 +328,10 @@ fn makeSpec(comptime Owner: type, comptime Hooks: type, comptime name: []const u
         .negatable = hasMeta(Owner, field, "no_value") or kind == .flag or @typeInfo(F) == .optional,
         .Value = Value,
         .parents = parents,
+        .parent_indices = parent_indices,
         .Owner = Owner,
         .field = field,
+        .field_index = field_index,
     };
 }
 
@@ -389,7 +423,7 @@ pub fn SpellingTable(comptime entries: []const scanner.LongSlot, comptime strict
 
         fn buildSlots() [cap]scanner.LongSlot {
             comptime {
-                @setEvalBranchQuota(200_000);
+                @setEvalBranchQuota(evalQuota(entries.len));
                 var out: [cap]scanner.LongSlot = @splat(.{});
                 for (entries) |e| {
                     var idx: usize = scanner.hashSpelling(strict_kebab, e.name) & (cap - 1);
@@ -438,10 +472,11 @@ pub fn Scope(comptime Hooks: type, comptime S: type) type {
 
         fn buildLookup() [all_specs.len]LookupEntry {
             comptime {
+                @setEvalBranchQuota(evalQuota(all_specs.len));
                 var out: [all_specs.len]LookupEntry = undefined;
                 for (all_specs, 0..) |s, i| {
                     out[i] = .{
-                        .name = kebab(s.name),
+                        .name = s.canonical,
                         .short = s.short,
                         .mode = s.mode,
                         .negatable = s.negatable,
@@ -453,6 +488,7 @@ pub fn Scope(comptime Hooks: type, comptime S: type) type {
 
         fn countShorts() usize {
             comptime {
+                @setEvalBranchQuota(evalQuota(all_specs.len));
                 var n: usize = 0;
                 for (all_specs) |s| {
                     if (s.short != null) n += 1;
@@ -463,6 +499,7 @@ pub fn Scope(comptime Hooks: type, comptime S: type) type {
 
         fn buildShorts() [countShorts()]scanner.ShortSlot {
             comptime {
+                @setEvalBranchQuota(evalQuota(all_specs.len));
                 var out: [countShorts()]scanner.ShortSlot = undefined;
                 var pos: usize = 0;
                 for (all_specs, 0..) |s, local_id| {
@@ -481,6 +518,7 @@ pub fn Scope(comptime Hooks: type, comptime S: type) type {
 
         fn countLongs() usize {
             comptime {
+                @setEvalBranchQuota(evalQuota(all_specs.len));
                 var n: usize = 0;
                 for (all_specs) |s| {
                     n += 1;
@@ -492,12 +530,13 @@ pub fn Scope(comptime Hooks: type, comptime S: type) type {
 
         fn buildLongs() [countLongs()]scanner.LongSlot {
             comptime {
+                @setEvalBranchQuota(evalQuota(all_specs.len));
                 var out: [countLongs()]scanner.LongSlot = undefined;
                 var pos: usize = 0;
                 // Positive options first so full names win over `--no-*` negations.
                 for (all_specs, 0..) |s, local_id| {
                     out[pos] = .{
-                        .name = kebab(s.name),
+                        .name = s.canonical,
                         .match = .{ .option = .{
                             .id = @intCast(local_id),
                             .mode = s.mode,
@@ -508,7 +547,7 @@ pub fn Scope(comptime Hooks: type, comptime S: type) type {
                 for (all_specs, 0..) |s, local_id| {
                     if (s.negatable) {
                         out[pos] = .{
-                            .name = "no-" ++ kebab(s.name),
+                            .name = "no-" ++ s.canonical,
                             .match = .{ .negated = .{
                                 .id = @intCast(local_id),
                             } },
@@ -521,6 +560,7 @@ pub fn Scope(comptime Hooks: type, comptime S: type) type {
         }
 
         fn bindShared(ptr: *S, local_id: u16, negated: bool, has_value: bool, val_text: []const u8) ParseError!void {
+            comptime @setEvalBranchQuota(evalQuota(all_specs.len));
             if (comptime all_specs.len == 0) unreachable;
             switch (local_id) {
                 inline 0...all_specs.len - 1 => |i| {
@@ -557,14 +597,107 @@ pub fn Scope(comptime Hooks: type, comptime S: type) type {
 
 fn validateScope(comptime list: []const Spec) []const Spec {
     comptime {
-        @setEvalBranchQuota(100_000);
+        @setEvalBranchQuota(evalQuota(list.len));
         if (list.len > std.math.maxInt(u16) + 1) {
             @compileError("too many options in a single scope (max 65536)");
         }
-        for (list, 0..) |a, i| {
-            for (list[i + 1 ..]) |b| validatePair(a, b);
-        }
+        validateSpecList(list);
         return list;
+    }
+}
+
+fn specLess(comptime list: []const Spec, a_idx: usize, b_idx: usize) bool {
+    return switch (std.mem.order(u8, list[a_idx].canonical, list[b_idx].canonical)) {
+        .lt => true,
+        .gt => false,
+        .eq => a_idx < b_idx,
+    };
+}
+
+fn siftDownSpecs(comptime list: []const Spec, order: []usize, root_in: usize, end: usize) void {
+    var root = root_in;
+    while (root * 2 + 1 < end) {
+        const left = root * 2 + 1;
+        var swap_idx = root;
+        if (specLess(list, order[swap_idx], order[left])) {
+            swap_idx = left;
+        }
+        if (left + 1 < end and specLess(list, order[swap_idx], order[left + 1])) {
+            swap_idx = left + 1;
+        }
+        if (swap_idx == root) return;
+        std.mem.swap(usize, &order[root], &order[swap_idx]);
+        root = swap_idx;
+    }
+}
+
+fn binarySearchCanonical(comptime list: []const Spec, order: []const usize, target: []const u8) ?usize {
+    var lo: usize = 0;
+    var hi: usize = order.len;
+    while (lo < hi) {
+        const mid = lo + (hi - lo) / 2;
+        switch (std.mem.order(u8, list[order[mid]].canonical, target)) {
+            .lt => lo = mid + 1,
+            .gt => hi = mid,
+            .eq => return order[mid],
+        }
+    }
+    return null;
+}
+
+/// Validate short-option uniqueness in O(N) and long-option / `--no-*` uniqueness in O(N log N).
+fn validateSpecList(comptime list: []const Spec) void {
+    comptime {
+        const n = list.len;
+        if (n <= 1) return;
+        @setEvalBranchQuota(evalQuota(n));
+
+        var seen_short: [256]?usize = @splat(null);
+        for (list, 0..) |s, i| {
+            if (s.short) |c| {
+                if (seen_short[c]) |prev_idx| {
+                    const prev = list[prev_idx];
+                    @compileError("duplicate short option -" ++ [_]u8{c} ++ " on " ++ prev.displayName() ++ " and " ++ s.displayName());
+                }
+                seen_short[c] = i;
+            }
+        }
+
+        var order: [n]usize = undefined;
+        for (0..n) |i| order[i] = i;
+
+        var start: usize = n / 2;
+        while (start > 0) {
+            start -= 1;
+            siftDownSpecs(list, &order, start, n);
+        }
+        var end: usize = n;
+        while (end > 1) {
+            end -= 1;
+            std.mem.swap(usize, &order[0], &order[end]);
+            siftDownSpecs(list, &order, 0, end);
+        }
+
+        for (order[0 .. n - 1], order[1..n]) |ia, ib| {
+            const a = list[ia];
+            const b = list[ib];
+            if (std.mem.eql(u8, a.canonical, b.canonical)) {
+                @compileError("duplicate option " ++ a.displayName() ++ " in " ++ @typeName(a.Owner) ++ " and " ++ @typeName(b.Owner));
+            }
+        }
+
+        for (list, 0..) |a, ia| {
+            if (a.canonical.len > 3 and std.mem.startsWith(u8, a.canonical, "no-")) {
+                if (binarySearchCanonical(list, &order, a.canonical[3..])) |ib| {
+                    const b = list[ib];
+                    if (b.negatable) {
+                        const first = if (ia < ib) a else b;
+                        const second = if (ia < ib) b else a;
+                        @compileError("ambiguous options " ++ first.displayName() ++ " and " ++ second.displayName() ++ ": one spells the negation of the other");
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -623,20 +756,27 @@ pub fn View(comptime Hooks: type, comptime scopes: []const type) type {
 
         fn validateCross() void {
             comptime {
-                @setEvalBranchQuota(100_000);
                 if (scopes.len > std.math.maxInt(u8) + 1) {
                     @compileError("too many scopes in view (max 256)");
                 }
                 validateHooks(Hooks);
-                for (scopes, 0..) |Sa, i| {
-                    const sa = Scope(Hooks, Sa).all_specs;
-                    for (scopes[i + 1 ..]) |Sb| {
-                        const sb = Scope(Hooks, Sb).all_specs;
-                        for (sa) |a| {
-                            for (sb) |b| validatePair(a, b);
-                        }
-                    }
+                if (scopes.len == 0) return;
+                if (scopes.len == 1) {
+                    _ = Scope(Hooks, scopes[0]).all_specs;
+                    return;
                 }
+                var total: usize = 0;
+                for (scopes) |S| total += Scope(Hooks, S).all_specs.len;
+                @setEvalBranchQuota(evalQuota(total));
+                var combined: [total]Spec = undefined;
+                var pos: usize = 0;
+                for (scopes) |S| {
+                    const slice = Scope(Hooks, S).all_specs;
+                    @memcpy(combined[pos..][0..slice.len], slice);
+                    pos += slice.len;
+                }
+                const final = combined;
+                validateSpecList(&final);
             }
         }
 
@@ -650,25 +790,6 @@ pub fn View(comptime Hooks: type, comptime scopes: []const type) type {
             }
         }
     };
-}
-
-fn validatePair(comptime a: Spec, comptime b: Spec) void {
-    if (sameSpelling(a.name, b.name)) {
-        @compileError("duplicate option " ++ a.displayName() ++ " in " ++ @typeName(a.Owner) ++ " and " ++ @typeName(b.Owner));
-    }
-    if (a.short != null and b.short != null and a.short.? == b.short.?) {
-        @compileError("duplicate short option -" ++ [_]u8{a.short.?} ++ " on " ++ a.displayName() ++ " and " ++ b.displayName());
-    }
-    if (negates(a, b) or negates(b, a)) {
-        @compileError("ambiguous options " ++ a.displayName() ++ " and " ++ b.displayName() ++ ": one spells the negation of the other");
-    }
-}
-
-/// `--no-<b>` would be ambiguous: `a` is spelled `no_<b>` and `b` can be negated.
-fn negates(comptime a: Spec, comptime b: Spec) bool {
-    return b.negatable and a.name.len == b.name.len + 3 and
-        a.name[0] == 'n' and a.name[1] == 'o' and isSeparator(a.name[2]) and
-        sameSpelling(b.name, a.name[3..]);
 }
 
 fn fieldPtr(comptime s: Spec, root: anytype) *s.Field() {
@@ -734,7 +855,7 @@ fn bindValue(comptime Hooks: type, comptime s: Spec, ptr: *s.Field(), has_value:
 /// Default of an option as seen from its option struct: a parent's default wins over the
 /// nested struct's own field default.
 pub fn defaultOf(comptime Root: type, comptime s: Spec) ?s.Field() {
-    return fieldDefault(Root, s.parents, s.field);
+    return fieldDefault(Root, s.parents, s.parent_indices, s.field, s.field_index);
 }
 
 fn PathType(comptime T: type, comptime path: []const []const u8) type {
@@ -742,22 +863,24 @@ fn PathType(comptime T: type, comptime path: []const []const u8) type {
     return PathType(@FieldType(T, path[0]), path[1..]);
 }
 
-fn fieldDefault(comptime T: type, comptime parents: []const []const u8, comptime field: []const u8) ?@FieldType(PathType(T, parents), field) {
+fn fieldDefault(
+    comptime T: type,
+    comptime parents: []const []const u8,
+    comptime parent_indices: []const usize,
+    comptime field: []const u8,
+    comptime field_index: usize,
+) ?@FieldType(PathType(T, parents), field) {
     comptime {
         const name = if (parents.len > 0) parents[0] else field;
+        const idx = if (parent_indices.len > 0) parent_indices[0] else field_index;
         const F = @FieldType(T, name);
-        const info = @typeInfo(T).@"struct";
-        for (info.field_names, info.field_attrs) |field_name, attrs| {
-            if (std.mem.eql(u8, field_name, name)) {
-                if (attrs.defaultValue(F)) |def| {
-                    if (parents.len == 0) return def;
-                    return @field(pathValue(F, def, parents[1..]), field);
-                }
-                if (parents.len == 0) return null;
-                return fieldDefault(F, parents[1..], field);
-            }
+        const attrs = @typeInfo(T).@"struct".field_attrs[idx];
+        if (attrs.defaultValue(F)) |def| {
+            if (parents.len == 0) return def;
+            return @field(pathValue(F, def, parents[1..]), field);
         }
-        unreachable;
+        if (parents.len == 0) return null;
+        return fieldDefault(F, parents[1..], parent_indices[1..], field, field_index);
     }
 }
 
@@ -807,6 +930,7 @@ fn parseEnum(comptime T: type, text: []const u8) ?T {
     const Entry = struct { name: []const u8, value: T };
     const entries = comptime blk: {
         const names = @typeInfo(T).@"enum".field_names;
+        @setEvalBranchQuota(evalQuota(names.len));
         var count: usize = 0;
         for (names) |tag| {
             if (hasSeparator(tag)) count += 1;

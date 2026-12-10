@@ -57,17 +57,13 @@ inline fn findEq(s: []const u8) usize {
     return s.len;
 }
 
-/// Constant-time O(1) identifier hash sampling 4 positions plus length.
+/// FNV-1a hash over every byte of `text`, normalizing `_` to `-` unless `strict_kebab` is set.
 pub inline fn hashSpelling(strict_kebab: bool, text: []const u8) u32 {
-    const n = text.len;
-    if (n == 0) return 0;
-    const b0: u32 = normSep(strict_kebab, text[0]);
-    const b1: u32 = normSep(strict_kebab, text[n >> 2]);
-    const b2: u32 = normSep(strict_kebab, text[(n * 3) >> 2]);
-    const b3: u32 = normSep(strict_kebab, text[n - 1]);
-    const sample: u32 = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
-    const h = (sample ^ (@as(u32, @truncate(n)) *% 0x9e3779b1)) *% 0x85ebca6b;
-    return h ^ (h >> 16);
+    var h: u32 = 0x811c9dc5;
+    for (text) |c| {
+        h = (h ^ @as(u32, normSep(strict_kebab, c))) *% 0x01000193;
+    }
+    return h;
 }
 
 inline fn eqlBytes(a: []const u8, b: []const u8) bool {
