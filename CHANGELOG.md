@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.4.2 - 2026-12-10
+
+- Sped up runtime parsing (~3x faster than `v0.4.1`, ~2x faster than `v0.4.0`) with an inlined register-sized `ArgScanner`, shared per-scope O(1) `.rodata` spelling tables (`comptime`-unrolled for small scopes and command sets), register-passed option binding, bulk positional copying after `--`, and cold error-diagnostic paths.
+- Replaced quadratic `O(N²)` comptime validation and default lookup across `Scope`, `View`, `CommandParser`, and `usage` with `O(N)` short-option tables, `O(N log N)` sorted binary search over pre-normalized kebab names, and direct `O(depth)` field-attribute indexing.
+- Scaled comptime `@setEvalBranchQuota` limits with option and command counts so large multi-section schemas compile reliably.
+
 ## v0.4.1 - 2026-12-10
 
 - Added `CommandParser.parseInto` to initialize `Result` and `Command` variants in place without copying large command unions, plus `Diagnostics.reset`.
