@@ -10,14 +10,20 @@ const Diagnostics = errors.Diagnostics;
 // Command trees
 //
 // A command spec is either an option struct type (a leaf command) or a branch
-// `.{ .options = Opts, .commands = .{ ... } }`.
+// `.{ .options = Opts, .commands = .{ ... } }` (`.options` defaults to `EmptyOptions`).
+
+pub const EmptyOptions = struct {};
+
+const spec_keys = [_][]const u8{ "name", "desc", "global", "hooks", "commands" };
+const branch_keys = [_][]const u8{ "options", "commands" };
 
 pub fn isBranch(comptime node: anytype) bool {
     return @TypeOf(node) != type;
 }
 
 pub fn NodeOptions(comptime node: anytype) type {
-    return if (isBranch(node)) node.options else node;
+    if (!isBranch(node)) return node;
+    return if (@hasField(@TypeOf(node), "options")) node.options else EmptyOptions;
 }
 
 pub fn commandNames(comptime commands: anytype) []const []const u8 {
@@ -34,26 +40,96 @@ pub fn CommandUnion(comptime commands: anytype) type {
 fn Payload(comptime node: anytype) type {
     if (comptime !isBranch(node)) return node;
     return struct {
-        options: node.options,
+        options: NodeOptions(node),
         command_name: []const u8,
         command_index: usize,
         command: CommandUnion(node.commands),
     };
 }
 
+pub fn validateSpec(comptime spec: anytype) void {
+    comptime {
+        const Spec = @TypeOf(spec);
+        if (@typeInfo(Spec) != .@"struct") {
+            @compileError("CommandParser spec must be a struct");
+        }
+        for (@typeInfo(Spec).@"struct".field_names) |key| {
+            for (spec_keys) |known| {
+                if (std.mem.eql(u8, key, known)) break;
+            } else @compileError("unknown CommandParser spec field ." ++ key ++
+                "; expected name, desc, global, hooks, or commands");
+        }
+        if (!@hasField(Spec, "global")) @compileError("CommandParser spec requires .global");
+        if (@TypeOf(spec.global) != type) @compileError("CommandParser .global must be a type");
+        if (!@hasField(Spec, "commands")) @compileError("CommandParser spec requires .commands");
+        if (@hasField(Spec, "hooks") and @TypeOf(spec.hooks) != type) {
+            @compileError("CommandParser .hooks must be a type");
+        }
+        if (@hasField(Spec, "name")) _ = @as([]const u8, spec.name);
+        if (@hasField(Spec, "desc")) _ = @as([]const u8, spec.desc);
+    }
+}
+
 /// Validate every set of options visible together (global alone at the root, and global
-/// paired with each command's own options), and the tree depth.
+/// paired with each command's own options), command names, branch shapes, and tree depth.
 pub fn validateTree(comptime Hooks: type, comptime Global: type, comptime commands: anytype) void {
     options.View(Hooks, &.{Global}).validate();
     validateCommands(Hooks, Global, commands, 0);
 }
 
+fn validateCommandName(comptime name: []const u8) void {
+    if (name.len == 0) {
+        @compileError("command name must not be empty");
+    }
+    if (name[0] == '-') {
+        @compileError("command name must not start with '-': " ++ name);
+    }
+    for (name) |c| {
+        if (c <= ' ') {
+            @compileError("invalid character in command name: " ++ name);
+        }
+    }
+}
+
+fn validateBranch(comptime name: []const u8, comptime node: anytype) void {
+    const Node = @TypeOf(node);
+    if (@typeInfo(Node) != .@"struct") {
+        @compileError("command '" ++ name ++ "' must be an option struct type or a branch struct");
+    }
+    for (@typeInfo(Node).@"struct".field_names) |key| {
+        for (branch_keys) |known| {
+            if (std.mem.eql(u8, key, known)) break;
+        } else @compileError("unknown branch field ." ++ key ++ " on command '" ++ name ++
+            "'; expected options or commands");
+    }
+    if (!@hasField(Node, "commands")) {
+        @compileError("command branch '" ++ name ++ "' requires .commands");
+    }
+    if (@hasField(Node, "options") and @TypeOf(node.options) != type) {
+        @compileError("command branch '" ++ name ++ "' .options must be a type");
+    }
+}
+
 fn validateCommands(comptime Hooks: type, comptime Global: type, comptime commands: anytype, comptime depth: usize) void {
-    if (commandNames(commands).len > 0 and depth >= Diagnostics.max_command_depth) {
+    if (@typeInfo(@TypeOf(commands)) != .@"struct") {
+        @compileError("commands must be a struct");
+    }
+    const names = commandNames(commands);
+    if (names.len == 0) {
+        @compileError("commands must declare at least one command");
+    }
+    if (depth >= Diagnostics.max_command_depth) {
         @compileError("command tree deeper than " ++ std.fmt.comptimePrint("{d}", .{Diagnostics.max_command_depth}));
     }
-    inline for (commandNames(commands)) |name| {
+    inline for (names, 0..) |name, i| {
+        validateCommandName(name);
+        for (names[i + 1 ..]) |other| {
+            if (options.sameSpelling(name, other)) {
+                @compileError("duplicate command '" ++ options.kebab(name) ++ "'");
+            }
+        }
         const node = @field(commands, name);
+        if (comptime isBranch(node)) validateBranch(name, node);
         options.View(Hooks, &.{ Global, NodeOptions(node) }).validate();
         if (comptime isBranch(node)) {
             validateCommands(Hooks, Global, node.commands, depth + 1);

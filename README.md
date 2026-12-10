@@ -123,7 +123,7 @@ var positionals_buf: [256][]const u8 = undefined;
 const parsed = try Cli.parse(&global, args, &positionals_buf, &diag);
 ```
 
-Global options are parsed into the caller's `global`, which may be pre-filled. The result contains `command`, `command_name`, `command_index`, and `positionals`. The `positionals` slice uses the caller-owned buffer.
+Global options are parsed into the caller's `global`, which may be pre-filled. The result contains `command`, `command_name`, `command_index`, and `positionals`. The `positionals` slice uses the caller-owned buffer. Optional `.name` and `.desc` fields on the spec fall back to `GlobalOpts.about.name` and `GlobalOpts.about.desc`. Branch `.options` is optional and defaults to an empty struct when a command group has no options of its own.
 
 `Cli.printUsage(path, writer)` prints help for the command at `path` (`&.{}` for the top level, `&.{ "service", "restart" }` for a nested command); unknown paths are `error.UnknownCommand`.
 
@@ -173,7 +173,7 @@ pub const meta = .{
 };
 ```
 
-Valid keys are `name`, `short`, `help`, `parse`, `flag_value`, `no_value`, and `skip`. Unknown keys, `meta` entries without a matching field, `.skip = true` combined with other keys, and duplicate long or short options are compile errors. `-h` and `--help` are reserved for help. `flag_value` is not allowed on flags (`bool`, `?bool`) or `Multi` lists. For `CommandParser`, options visible together (global options plus the current command's) must be unique; other commands may reuse spellings.
+Valid keys are `name`, `short`, `help`, `parse`, `flag_value`, `no_value`, and `skip`. Unknown keys in `meta`, `about`, `Hooks`, `CommandParser` specs, or command branches, `meta` entries without a matching field, `.skip = true` combined with other keys, duplicate long or short options, and colliding or invalid sibling command names are compile errors. `-h` and `--help` are reserved for help. `flag_value` is not allowed on flags (`bool`, `?bool`) or `Multi` lists. For `CommandParser`, options visible together (global options plus the current command's) must be unique; other commands may reuse spellings.
 
 - `.name = "bind"` renames a long option (and its `--no-*` negation) without changing the Zig field name. On a nested option struct, `.name` renames its prefix (or flattens it with `.name = ""`).
 - `.skip = true` excludes a field or nested struct completely (including unsupported types such as arrays or internal state).
@@ -181,7 +181,7 @@ Valid keys are `name`, `short`, `help`, `parse`, `flag_value`, `no_value`, and `
 
 Long names accept `-` and `_` interchangeably: `--dry-run` and `--dry_run` both set `dry_run`. The same holds for command names and enum values. Set `pub const strict_kebab = true;` on `Hooks` to require `-` (reject `_`) in long options, `--no-*` negations, and command names.
 
-Optional `about` decl for program info (for `CommandParser`, `about.desc` on a command's options struct describes the command in help):
+Optional `about` decl for program info (for `CommandParser`, `Global.about` provides default `.name` and `.desc` when omitted from the spec, and `about.desc` on a command's options struct describes the command in help):
 
 ```zig
 pub const about = .{

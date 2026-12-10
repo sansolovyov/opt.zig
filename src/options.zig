@@ -20,6 +20,8 @@ pub const NoHooks = struct {};
 /// Keys an option's `meta` entry may declare.
 const meta_keys = [_][]const u8{ "name", "short", "help", "parse", "flag_value", "no_value", "skip" };
 const section_forbidden_meta_keys = [_][]const u8{ "short", "help", "flag_value", "no_value" };
+const about_keys = [_][]const u8{ "name", "desc", "usage" };
+const hook_decls = [_][]const u8{ "isScalar", "decodeScalar", "strict_kebab" };
 
 /// How an option binds argv text to its field.
 pub const Kind = enum {
@@ -70,14 +72,33 @@ pub const LookupEntry = struct {
     negatable: bool,
 };
 
-pub fn specs(comptime T: type, comptime Hooks: type) []const Spec {
+pub fn validateHooks(comptime Hooks: type) void {
     comptime {
-        @setEvalBranchQuota(100_000);
-        if (@typeInfo(T) != .@"struct") @compileError("options must be a struct: " ++ @typeName(T));
+        if (@typeInfo(Hooks) != .@"struct") {
+            @compileError("hooks must be a struct: " ++ @typeName(Hooks));
+        }
+        const info = @typeInfo(Hooks).@"struct";
+        if (info.field_names.len > 0) {
+            @compileError("hooks must only contain declarations, not fields: " ++ @typeName(Hooks));
+        }
+        for (info.decl_names) |decl_name| {
+            for (hook_decls) |known| {
+                if (std.mem.eql(u8, decl_name, known)) break;
+            } else @compileError("unknown hooks declaration '" ++ decl_name ++ "' on " ++ @typeName(Hooks) ++
+                "; expected isScalar, decodeScalar, or strict_kebab");
+        }
         if (@hasDecl(Hooks, "isScalar") and !@hasDecl(Hooks, "decodeScalar")) {
             @compileError("hooks declare isScalar but not decodeScalar: " ++ @typeName(Hooks));
         }
         _ = isStrictKebab(Hooks);
+    }
+}
+
+pub fn specs(comptime T: type, comptime Hooks: type) []const Spec {
+    comptime {
+        @setEvalBranchQuota(100_000);
+        if (@typeInfo(T) != .@"struct") @compileError("options must be a struct: " ++ @typeName(T));
+        validateHooks(Hooks);
         const total = countSpecs(T, Hooks);
         var buf: [total]Spec = undefined;
         var pos: usize = 0;
@@ -90,6 +111,7 @@ pub fn specs(comptime T: type, comptime Hooks: type) []const Spec {
 fn countSpecs(comptime T: type, comptime Hooks: type) usize {
     comptime {
         validateMetaEntries(T);
+        validateAbout(T);
         const meta_only = isMetaOnly(T);
         var total: usize = 0;
         const info = @typeInfo(T).@"struct";
@@ -131,16 +153,17 @@ fn collectInto(
                     if (custom.len == 0) break :blk prefix;
                     validateOptionName(T, field_name, custom);
                     break :blk prefix ++ custom ++ "_";
-                } else prefix ++ field_name ++ "_";
+                } else blk: {
+                    validateOptionName(T, field_name, field_name);
+                    break :blk prefix ++ field_name ++ "_";
+                };
                 collectInto(F, Hooks, section_prefix, parents ++ .{@as([]const u8, field_name)}, out, pos);
             } else {
                 if (@typeInfo(F) == .optional and isSection(@typeInfo(F).optional.child, Hooks)) {
                     @compileError("optional nested option structs are not supported: " ++ @typeName(T) ++ "." ++ field_name);
                 }
-                const local_name = if (metaName(T, field_name)) |custom| blk: {
-                    validateOptionName(T, field_name, custom);
-                    break :blk custom;
-                } else field_name;
+                const local_name = if (metaName(T, field_name)) |custom| custom else field_name;
+                validateOptionName(T, field_name, local_name);
                 out[pos.*] = makeSpec(T, Hooks, prefix ++ local_name, parents, field_name);
                 pos.* += 1;
             }
@@ -150,16 +173,39 @@ fn collectInto(
 
 fn validateMetaEntries(comptime T: type) void {
     if (!@hasDecl(T, "meta")) return;
-    for (@typeInfo(@TypeOf(T.meta)).@"struct".field_names) |field_name| {
+    const Meta = @TypeOf(T.meta);
+    if (@typeInfo(Meta) != .@"struct") {
+        @compileError("meta must be a struct on " ++ @typeName(T));
+    }
+    for (@typeInfo(Meta).@"struct".field_names) |field_name| {
         if (!@hasField(T, field_name)) {
             @compileError("meta entry has no matching option field: " ++ @typeName(T) ++ "." ++ field_name);
         }
-        for (@typeInfo(@TypeOf(@field(T.meta, field_name))).@"struct".field_names) |key| {
+        const Entry = @TypeOf(@field(T.meta, field_name));
+        if (@typeInfo(Entry) != .@"struct") {
+            @compileError("meta entry must be a struct on " ++ @typeName(T) ++ "." ++ field_name);
+        }
+        for (@typeInfo(Entry).@"struct".field_names) |key| {
             for (meta_keys) |known| {
                 if (std.mem.eql(u8, key, known)) break;
             } else @compileError("unknown meta key ." ++ key ++ " on " ++ @typeName(T) ++ "." ++ field_name ++
                 "; expected name, short, help, parse, flag_value, no_value, or skip");
         }
+    }
+}
+
+fn validateAbout(comptime T: type) void {
+    if (!@hasDecl(T, "about")) return;
+    const About = @TypeOf(T.about);
+    if (@typeInfo(About) != .@"struct") {
+        @compileError("about must be a struct on " ++ @typeName(T));
+    }
+    for (@typeInfo(About).@"struct".field_names) |key| {
+        for (about_keys) |known| {
+            if (std.mem.eql(u8, key, known)) break;
+        } else @compileError("unknown about key ." ++ key ++ " on " ++ @typeName(T) ++
+            "; expected name, desc, or usage");
+        _ = @as([]const u8, @field(T.about, key));
     }
 }
 
@@ -195,14 +241,14 @@ fn metaName(comptime Owner: type, comptime field_name: []const u8) ?[]const u8 {
 
 fn validateOptionName(comptime Owner: type, comptime field_name: []const u8, comptime name: []const u8) void {
     if (name.len == 0) {
-        @compileError("meta .name must not be empty on " ++ @typeName(Owner) ++ "." ++ field_name);
+        @compileError("option name must not be empty on " ++ @typeName(Owner) ++ "." ++ field_name);
     }
     if (name[0] == '-') {
-        @compileError("meta .name must not start with '-' on " ++ @typeName(Owner) ++ "." ++ field_name);
+        @compileError("option name must not start with '-' on " ++ @typeName(Owner) ++ "." ++ field_name);
     }
     for (name) |c| {
         if (c == '=' or c <= ' ') {
-            @compileError("invalid character in meta .name on " ++ @typeName(Owner) ++ "." ++ field_name);
+            @compileError("invalid character in option name on " ++ @typeName(Owner) ++ "." ++ field_name);
         }
     }
 }
@@ -308,7 +354,7 @@ pub fn spellingMatches(canonical: []const u8, text: []const u8) bool {
     return true;
 }
 
-fn sameSpelling(a: []const u8, b: []const u8) bool {
+pub fn sameSpelling(a: []const u8, b: []const u8) bool {
     if (a.len != b.len) return false;
     for (a, b) |ca, cb| {
         if (ca != cb and !(isSeparator(ca) and isSeparator(cb))) return false;
@@ -456,7 +502,7 @@ pub fn View(comptime Hooks: type, comptime scopes: []const type) type {
                 if (scopes.len > std.math.maxInt(u8) + 1) {
                     @compileError("too many scopes in view (max 256)");
                 }
-                _ = isStrictKebab(Hooks);
+                validateHooks(Hooks);
                 for (scopes, 0..) |Sa, i| {
                     const sa = Scope(Hooks, Sa).all_specs;
                     for (scopes[i + 1 ..]) |Sb| {
@@ -613,6 +659,7 @@ fn pathValue(comptime T: type, comptime value: T, comptime path: []const []const
 /// like kdl.zig; returning null falls back to built-in parsing unless the type is a
 /// custom scalar.
 pub fn parseValue(comptime T: type, comptime Hooks: type, text: []const u8) ParseError!T {
+    comptime validateHooks(Hooks);
     if (@typeInfo(T) == .optional) return try parseValue(@typeInfo(T).optional.child, Hooks, text);
 
     if (comptime @hasDecl(Hooks, "decodeScalar")) {

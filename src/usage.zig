@@ -20,16 +20,17 @@ pub fn scopesHelp(comptime scopes: []const type, comptime Hooks: type) []const u
         @setEvalBranchQuota(100_000);
         options.View(Hooks, scopes).validate();
         var out: []const u8 = "";
-        if (scopes.len > 0 and @hasDecl(scopes[0], "about")) {
-            const about = scopes[0].about;
-            if (@hasField(@TypeOf(about), "name")) {
-                out = out ++ about.name;
-                if (@hasField(@TypeOf(about), "desc")) out = out ++ " - " ++ about.desc;
+        if (scopes.len > 0) {
+            const name = aboutField(scopes[0], "name");
+            const desc = aboutField(scopes[0], "desc");
+            if (name) |n| {
+                out = out ++ n;
+                if (desc) |d| out = out ++ " - " ++ d;
                 out = out ++ "\n\n";
-            } else if (@hasField(@TypeOf(about), "desc")) {
-                out = out ++ about.desc ++ "\n\n";
+            } else if (desc) |d| {
+                out = out ++ d ++ "\n\n";
             }
-            if (@hasField(@TypeOf(about), "usage")) out = out ++ about.usage ++ "\n";
+            if (aboutField(scopes[0], "usage")) |u| out = out ++ u ++ "\n";
         }
         var total_entries: usize = 1;
         for (scopes) |S| total_entries += optionEntries(S, Hooks).len;
@@ -63,12 +64,13 @@ pub fn commandHelp(comptime spec: anytype, comptime Hooks: type, comptime path: 
     comptime {
         @setEvalBranchQuota(100_000);
         const node = walk(spec.commands, path, .{
-            .desc = if (@hasField(@TypeOf(spec), "desc")) spec.desc else null,
+            .desc = if (@hasField(@TypeOf(spec), "desc")) spec.desc else aboutField(spec.global, "desc"),
         });
 
         var local: []const u8 = "";
-        if (@hasField(@TypeOf(spec), "name")) {
-            local = local ++ usageLine(spec.name, path, node.commands != null);
+        const name: ?[]const u8 = if (@hasField(@TypeOf(spec), "name")) spec.name else aboutField(spec.global, "name");
+        if (name) |n| {
+            local = local ++ usageLine(n, path, node.commands != null);
         }
         if (node.desc) |d| local = local ++ d ++ "\n\n";
         if (node.commands) |commands| {
@@ -142,7 +144,7 @@ fn walk(comptime commands: anytype, comptime path: []const []const u8, comptime 
         var cmds: [names.len]Entry = undefined;
         for (names, 0..) |name, i| {
             const Opts = parser.NodeOptions(@field(commands, name));
-            cmds[i] = .{ .left = options.kebab(name), .right = aboutDesc(Opts) orelse "" };
+            cmds[i] = .{ .left = options.kebab(name), .right = aboutField(Opts, "desc") orelse "" };
         }
         const final = cmds;
         node.commands = &final;
@@ -152,16 +154,16 @@ fn walk(comptime commands: anytype, comptime path: []const []const u8, comptime 
     const Opts = parser.NodeOptions(child);
     const next = Node{
         .opts = Opts,
-        .desc = aboutDesc(Opts),
+        .desc = aboutField(Opts, "desc"),
     };
     if (parser.isBranch(child)) return walk(child.commands, path[1..], next);
     return next;
 }
 
-fn aboutDesc(comptime T: type) ?[]const u8 {
+fn aboutField(comptime T: type, comptime field: []const u8) ?[]const u8 {
     if (!@hasDecl(T, "about")) return null;
-    if (!@hasField(@TypeOf(T.about), "desc")) return null;
-    return T.about.desc;
+    if (!@hasField(@TypeOf(T.about), field)) return null;
+    return @field(T.about, field);
 }
 
 fn ScopeEntries(comptime T: type, comptime Hooks: type) type {
@@ -218,7 +220,10 @@ fn shortTypeName(comptime T: type) []const u8 {
 
 fn defaultText(comptime Root: type, comptime s: options.Spec) ?[]const u8 {
     const F = s.Field();
-    if (F == []const u8) return options.defaultOf(Root, s);
+    if (F == []const u8) {
+        const def = options.defaultOf(Root, s) orelse return null;
+        return if (def.len > 0) def else null;
+    }
     return switch (@typeInfo(F)) {
         .int, .float => if (options.defaultOf(Root, s)) |def| std.fmt.comptimePrint("{d}", .{def}) else null,
         .@"enum" => if (options.defaultOf(Root, s)) |def| @tagName(def) else null,
