@@ -1,15 +1,18 @@
 const std = @import("std");
 
-pub const ValueMode = enum { none, required, optional_inline };
+pub const ValueMode = enum(u2) { none, required, optional_inline };
 
 /// What an option spelling refers to, as decided by the caller's resolver.
 pub const Match = union(enum) {
     help,
     option: struct {
-        scope: usize = 0,
-        id: usize,
-        negated: bool = false,
+        id: u16,
+        scope: u8 = 0,
         mode: ValueMode,
+    },
+    negated: struct {
+        id: u16,
+        scope: u8 = 0,
     },
 };
 
@@ -38,21 +41,16 @@ pub const OptionName = union(enum) {
 pub const Token = union(enum) {
     help,
     end_options,
+    unknown,
     positional: struct {
         index: usize,
         value: []const u8,
     },
     option: struct {
-        index: usize,
-        name: OptionName,
-        scope: usize,
-        id: usize,
-        negated: bool,
         value: ?[]const u8,
-    },
-    unknown: struct {
-        index: usize,
-        name: OptionName,
+        id: u16,
+        scope: u8,
+        negated: bool,
     },
 };
 
@@ -62,10 +60,26 @@ pub const ArgScanner = struct {
     args: []const []const u8,
     i: usize = 0,
     short_i: usize = 0,
+    /// Index in `args` of the most recently yielded `.option` or `.unknown` token.
+    token_index: usize = 0,
+    /// Short option letter for the most recently yielded short `.option` or `.unknown` token.
+    last_short: u8 = 0,
     stop_options: bool = false,
 
     pub fn init(args: []const []const u8) ArgScanner {
         return .{ .args = args };
+    }
+
+    /// Reconstruct the option spelling as typed for the most recently yielded
+    /// `.option` or `.unknown` token. Called only on the error path.
+    pub fn optionName(self: *const ArgScanner) OptionName {
+        const arg = self.args[self.token_index];
+        if (arg.len > 2 and arg[0] == '-' and arg[1] == '-') {
+            const body = arg[2..];
+            const eq = std.mem.indexOfScalar(u8, body, '=');
+            return .{ .long = if (eq) |e| body[0..e] else body };
+        }
+        return .{ .short = self.last_short };
     }
 
     /// Consume the next argument as a value, whatever it looks like.
@@ -99,14 +113,17 @@ pub const ArgScanner = struct {
                 const typed = if (eq) |e| body[0..e] else body;
                 var value: ?[]const u8 = if (eq) |e| body[e + 1 ..] else null;
                 self.i += 1;
+                self.token_index = index;
 
-                const match = resolver.resolveLong(typed) orelse
-                    return .{ .unknown = .{ .index = index, .name = .{ .long = typed } } };
+                const match = resolver.resolveLong(typed) orelse return .unknown;
                 switch (match) {
                     .help => return .help,
                     .option => |o| {
                         if (value == null and o.mode == .required) value = self.takeValue();
-                        return .{ .option = .{ .index = index, .name = .{ .long = typed }, .scope = o.scope, .id = o.id, .negated = o.negated, .value = value } };
+                        return .{ .option = .{ .value = value, .id = o.id, .scope = o.scope, .negated = false } };
+                    },
+                    .negated => |o| {
+                        return .{ .option = .{ .value = value, .id = o.id, .scope = o.scope, .negated = true } };
                     },
                 }
             }
@@ -130,10 +147,12 @@ pub const ArgScanner = struct {
         const index = self.i;
         const c = arg[self.short_i];
         const rest = arg[self.short_i + 1 ..];
+        self.token_index = index;
+        self.last_short = c;
 
         const match = resolver.resolveShort(c) orelse {
             self.endBundle();
-            return .{ .unknown = .{ .index = index, .name = .{ .short = c } } };
+            return .unknown;
         };
         const o = switch (match) {
             .help => {
@@ -141,6 +160,7 @@ pub const ArgScanner = struct {
                 return .help;
             },
             .option => |o| o,
+            .negated => unreachable,
         };
 
         var value: ?[]const u8 = null;
@@ -155,7 +175,7 @@ pub const ArgScanner = struct {
                 value = self.takeValue();
             }
         }
-        return .{ .option = .{ .index = index, .name = .{ .short = c }, .scope = o.scope, .id = o.id, .negated = false, .value = value } };
+        return .{ .option = .{ .value = value, .id = o.id, .scope = o.scope, .negated = false } };
     }
 
     fn endBundle(self: *ArgScanner) void {

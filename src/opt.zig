@@ -84,10 +84,10 @@ pub fn parseScopes(comptime scopes: []const type, ptrs: Ptrs(scopes), args: []co
 
 /// Like `parseScopes`, with custom scalar hooks.
 pub fn parseScopesWith(comptime scopes: []const type, comptime Hooks: type, ptrs: Ptrs(scopes), args: []const []const u8, positionals_buf: [][]const u8, diag: ?*Diagnostics) ParseError![]const []const u8 {
-    if (diag) |d| d.* = .{};
+    if (diag) |d| d.reset();
     var sc = scanner.ArgScanner.init(args);
     var positionals: parser.Positionals = .{ .buf = positionals_buf };
-    try parser.parseLevel(Hooks, scopes, .{}, ptrs, &sc, &positionals, diag);
+    try parser.parseLevel(Hooks, scopes, .{}, ptrs, &sc, &positionals, diag, {});
     return positionals.slice();
 }
 
@@ -140,20 +140,26 @@ pub fn CommandParser(comptime spec: anytype) type {
             positionals: []const []const u8,
         };
 
+        /// Parse args into `global` and `result` in place, avoiding copies of large `Command`
+        /// unions. `global` may be pre-filled; `result` is initialized on success and left
+        /// undefined on error.
+        pub fn parseInto(global: *Global, result: *Result, args: []const []const u8, positionals_buf: [][]const u8, diag: ?*Diagnostics) ParseError!void {
+            if (diag) |d| d.reset();
+            var sc = scanner.ArgScanner.init(args);
+            var positionals: parser.Positionals = .{ .buf = positionals_buf };
+            const found = try parser.parseLevel(Hooks, &.{Global}, spec.commands, .{global}, &sc, &positionals, diag, &result.command);
+            result.command_name = found.name;
+            result.command_index = found.index;
+            result.positionals = positionals.slice();
+        }
+
         /// Parse args into `global`, which may be pre-filled (defaults, a config file), and
         /// the selected command. On error, `diag` (if given) tells where; on `error.Help`,
         /// `diag.commandPath()` is the command whose help was asked for.
         pub fn parse(global: *Global, args: []const []const u8, positionals_buf: [][]const u8, diag: ?*Diagnostics) ParseError!Result {
-            if (diag) |d| d.* = .{};
-            var sc = scanner.ArgScanner.init(args);
-            var positionals: parser.Positionals = .{ .buf = positionals_buf };
-            const found = try parser.parseLevel(Hooks, &.{Global}, spec.commands, .{global}, &sc, &positionals, diag);
-            return .{
-                .command = found.command,
-                .command_name = found.name,
-                .command_index = found.index,
-                .positionals = positionals.slice(),
-            };
+            var result: Result = undefined;
+            try parseInto(global, &result, args, positionals_buf, diag);
+            return result;
         }
 
         pub const PrintError = std.Io.Writer.Error || error{UnknownCommand};
@@ -1894,14 +1900,17 @@ test "Scope lookup table is runtime data and shared across views" {
     const V = options.View(NoHooks, &.{ Global, Sub });
     const resolver: scanner.Resolver = V.resolver;
     const m_global = resolver.resolveLong("port").?;
-    try std.testing.expectEqual(@as(usize, 0), m_global.option.scope);
-    try std.testing.expectEqual(@as(usize, 1), m_global.option.id);
+    try std.testing.expectEqual(@as(u8, 0), m_global.option.scope);
+    try std.testing.expectEqual(@as(u16, 1), m_global.option.id);
+    const m_neg = resolver.resolveLong("no-dry-run").?;
+    try std.testing.expectEqual(@as(u8, 0), m_neg.negated.scope);
+    try std.testing.expectEqual(@as(u16, 0), m_neg.negated.id);
     const m_sub = resolver.resolveLong("target_name").?;
-    try std.testing.expectEqual(@as(usize, 1), m_sub.option.scope);
-    try std.testing.expectEqual(@as(usize, 0), m_sub.option.id);
+    try std.testing.expectEqual(@as(u8, 1), m_sub.option.scope);
+    try std.testing.expectEqual(@as(u16, 0), m_sub.option.id);
     const m_short = resolver.resolveShort('t').?;
-    try std.testing.expectEqual(@as(usize, 1), m_short.option.scope);
-    try std.testing.expectEqual(@as(usize, 0), m_short.option.id);
+    try std.testing.expectEqual(@as(u8, 1), m_short.option.scope);
+    try std.testing.expectEqual(@as(u16, 0), m_short.option.id);
 
     // Runtime spelling matching works with non-comptime slices.
     var canonical_buf = "dry-run".*;
@@ -2099,4 +2108,160 @@ test "large command tree with mixed option types validates and renders help clea
     try Cli.printUsage(&.{ "group", "sub-a" }, &w);
     try std.testing.expect(std.mem.indexOf(u8, w.buffered(), "Usage: bigapp group sub-a [options]\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, w.buffered(), "--jobs <u8>") != null);
+}
+
+test "scanner payload types stay compact" {
+    try std.testing.expect(@sizeOf(?scanner.Match) <= 8);
+    try std.testing.expect(@sizeOf(scanner.Token) <= 32);
+    try std.testing.expect(@sizeOf(?scanner.Token) <= 40);
+}
+
+test "Diagnostics.reset clears fields without overwriting command_buf" {
+    const Opts = struct {
+        port: u16 = 8080,
+        verbose: bool = false,
+        pub const meta = .{
+            .port = .{ .short = 'p' },
+            .verbose = .{ .short = 'v' },
+        };
+    };
+
+    var diag: Diagnostics = .{};
+    diag.pushCommand("sentinel-cmd");
+    diag.command_buf[1] = "untouched-slot";
+    diag.arg_index = 3;
+    diag.option = .{ .long = "port" };
+    diag.value = "bad";
+
+    var opts: Opts = .{};
+    var pos: [4][]const u8 = undefined;
+    _ = try parse(Opts, &opts, &.{"-v"}, &pos, &diag);
+
+    try std.testing.expectEqual(@as(?usize, null), diag.arg_index);
+    try std.testing.expectEqual(@as(?OptionName, null), diag.option);
+    try std.testing.expectEqual(@as(?[]const u8, null), diag.value);
+    try std.testing.expectEqual(@as(usize, 0), diag.commandPath().len);
+    // Reset leaves the unused 128-byte command_buf untouched.
+    try std.testing.expectEqualStrings("sentinel-cmd", diag.command_buf[0]);
+    try std.testing.expectEqualStrings("untouched-slot", diag.command_buf[1]);
+}
+
+test "error diagnostics reconstruct option names across long, negated, and bundled short forms" {
+    const Opts = struct {
+        my_port: u16 = 8080,
+        verbose: bool = false,
+        pub const meta = .{
+            .my_port = .{ .short = 'p' },
+            .verbose = .{ .short = 'v' },
+        };
+    };
+
+    const Case = struct {
+        args: []const []const u8,
+        err: ParseError,
+        index: usize,
+        msg: []const u8,
+    };
+    const cases = [_]Case{
+        .{ .args = &.{ "-v", "--my_port=abc" }, .err = error.InvalidValue, .index = 1, .msg = "invalid value 'abc' for --my_port" },
+        .{ .args = &.{"--no-verbose=1"}, .err = error.InvalidValue, .index = 0, .msg = "invalid value '1' for --no-verbose" },
+        .{ .args = &.{"-vpabc"}, .err = error.InvalidValue, .index = 0, .msg = "invalid value 'abc' for -p" },
+        .{ .args = &.{ "-vp", "abc" }, .err = error.InvalidValue, .index = 0, .msg = "invalid value 'abc' for -p" },
+        .{ .args = &.{"-vp"}, .err = error.MissingValue, .index = 0, .msg = "missing value for -p" },
+        .{ .args = &.{"-vx"}, .err = error.UnknownOption, .index = 0, .msg = "unknown option -x" },
+        .{ .args = &.{ "-v", "--bogus=1" }, .err = error.UnknownOption, .index = 1, .msg = "unknown option --bogus" },
+        .{ .args = &.{"---"}, .err = error.UnknownOption, .index = 0, .msg = "unknown option ---" },
+    };
+
+    var pos: [4][]const u8 = undefined;
+    var diag: Diagnostics = .{};
+    var buf: [128]u8 = undefined;
+    for (cases) |c| {
+        var opts: Opts = .{};
+        try std.testing.expectError(c.err, parse(Opts, &opts, c.args, &pos, &diag));
+        try std.testing.expectEqual(@as(?usize, c.index), diag.arg_index);
+        var w = std.Io.Writer.fixed(&buf);
+        try diag.write(c.err, &w);
+        try std.testing.expectEqualStrings(c.msg, w.buffered());
+    }
+}
+
+test "CommandParser.parseInto initializes large and nested command variants in place" {
+    const Global = struct {
+        verbose: bool = false,
+        pub const meta = .{ .verbose = .{ .short = 'v' } };
+    };
+    const HeavyLeaf = struct {
+        items: Multi([]const u8, 64) = .{},
+        count: u32 = 7,
+        pub const meta = .{ .items = .{ .short = 'i' } };
+    };
+    const BranchOpts = struct {
+        name: []const u8 = "default",
+    };
+    const Cli = CommandParser(.{
+        .global = Global,
+        .commands = .{
+            .empty = struct {},
+            .heavy = HeavyLeaf,
+            .group = .{
+                .options = BranchOpts,
+                .commands = .{
+                    .sub = HeavyLeaf,
+                },
+            },
+        },
+    });
+
+    var pos: [8][]const u8 = undefined;
+    var diag: Diagnostics = .{};
+
+    // Heavy leaf command initialized in place.
+    {
+        var global: Global = .{};
+        var result: Cli.Result = undefined;
+        try Cli.parseInto(&global, &result, &.{ "-v", "heavy", "-i", "a", "-i", "b", "pos1" }, &pos, &diag);
+        try std.testing.expect(global.verbose);
+        try std.testing.expectEqualStrings("heavy", result.command_name);
+        try std.testing.expectEqual(@as(usize, 1), result.command_index);
+        try std.testing.expectEqual(@as(usize, 1), result.positionals.len);
+        try std.testing.expectEqualStrings("pos1", result.positionals[0]);
+        try std.testing.expectEqual(@as(u32, 7), result.command.heavy.count);
+        try std.testing.expectEqual(@as(usize, 2), result.command.heavy.items.constSlice().len);
+        try std.testing.expectEqualStrings("a", result.command.heavy.items.constSlice()[0]);
+        try std.testing.expectEqualStrings("b", result.command.heavy.items.constSlice()[1]);
+    }
+
+    // Nested branch command initialized in place.
+    {
+        var global: Global = .{};
+        var result: Cli.Result = undefined;
+        try Cli.parseInto(&global, &result, &.{ "group", "--name", "cam", "sub", "--count", "42", "-i", "x" }, &pos, &diag);
+        try std.testing.expectEqualStrings("group", result.command_name);
+        try std.testing.expectEqualStrings("cam", result.command.group.options.name);
+        try std.testing.expectEqualStrings("sub", result.command.group.command_name);
+        try std.testing.expectEqual(@as(usize, 3), result.command.group.command_index);
+        try std.testing.expectEqual(@as(u32, 42), result.command.group.command.sub.count);
+        try std.testing.expectEqualStrings("x", result.command.group.command.sub.items.constSlice()[0]);
+    }
+
+    // Zero-sized leaf command works cleanly.
+    {
+        var global: Global = .{};
+        var result: Cli.Result = undefined;
+        try Cli.parseInto(&global, &result, &.{"empty"}, &pos, &diag);
+        try std.testing.expect(result.command == .empty);
+    }
+
+    // Error populates diagnostics and commandPath accurately.
+    {
+        var global: Global = .{};
+        var result: Cli.Result = undefined;
+        try std.testing.expectError(error.InvalidValue, Cli.parseInto(&global, &result, &.{ "group", "sub", "--count", "nope" }, &pos, &diag));
+        try std.testing.expectEqual(@as(?usize, 2), diag.arg_index);
+        try std.testing.expectEqualStrings("nope", diag.value.?);
+        try std.testing.expectEqual(@as(usize, 2), diag.commandPath().len);
+        try std.testing.expectEqualStrings("group", diag.commandPath()[0]);
+        try std.testing.expectEqualStrings("sub", diag.commandPath()[1]);
+    }
 }

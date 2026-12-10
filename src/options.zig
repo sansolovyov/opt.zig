@@ -359,7 +359,7 @@ pub fn Scope(comptime Hooks: type, comptime S: type) type {
             }
         }
 
-        pub fn bind(ptr: *S, local_id: usize, negated: bool, value: ?[]const u8) ParseError!void {
+        pub fn bind(ptr: *S, local_id: u16, negated: bool, value: ?[]const u8) ParseError!void {
             if (comptime all_specs.len == 0) unreachable;
             switch (local_id) {
                 inline 0...all_specs.len - 1 => |i| {
@@ -379,6 +379,9 @@ pub fn Scope(comptime Hooks: type, comptime S: type) type {
 fn validateScope(comptime list: []const Spec) []const Spec {
     comptime {
         @setEvalBranchQuota(100_000);
+        if (list.len > std.math.maxInt(u16) + 1) {
+            @compileError("too many options in a single scope (max 65536)");
+        }
         for (list, 0..) |a, i| {
             for (list[i + 1 ..]) |b| validatePair(a, b);
         }
@@ -391,7 +394,7 @@ noinline fn resolveLongTables(tables: []const []const LookupEntry, strict_kebab:
     for (tables, 0..) |entries, scope_idx| {
         for (entries, 0..) |entry, local_id| {
             if (matchSpelling(strict_kebab, entry.name, text)) {
-                return .{ .option = .{ .scope = scope_idx, .id = local_id, .mode = entry.mode } };
+                return .{ .option = .{ .scope = @intCast(scope_idx), .id = @intCast(local_id), .mode = entry.mode } };
             }
         }
     }
@@ -402,7 +405,7 @@ noinline fn resolveLongTables(tables: []const []const LookupEntry, strict_kebab:
         for (tables, 0..) |entries, scope_idx| {
             for (entries, 0..) |entry, local_id| {
                 if (entry.negatable and matchSpelling(strict_kebab, entry.name, rest)) {
-                    return .{ .option = .{ .scope = scope_idx, .id = local_id, .negated = true, .mode = .none } };
+                    return .{ .negated = .{ .scope = @intCast(scope_idx), .id = @intCast(local_id) } };
                 }
             }
         }
@@ -415,7 +418,7 @@ noinline fn resolveShortTables(tables: []const []const LookupEntry, c: u8) ?scan
     for (tables, 0..) |entries, scope_idx| {
         for (entries, 0..) |entry, local_id| {
             if (entry.short) |short| {
-                if (short == c) return .{ .option = .{ .scope = scope_idx, .id = local_id, .mode = entry.mode } };
+                if (short == c) return .{ .option = .{ .scope = @intCast(scope_idx), .id = @intCast(local_id), .mode = entry.mode } };
             }
         }
     }
@@ -450,6 +453,9 @@ pub fn View(comptime Hooks: type, comptime scopes: []const type) type {
         fn validateCross() void {
             comptime {
                 @setEvalBranchQuota(100_000);
+                if (scopes.len > std.math.maxInt(u8) + 1) {
+                    @compileError("too many scopes in view (max 256)");
+                }
                 _ = isStrictKebab(Hooks);
                 for (scopes, 0..) |Sa, i| {
                     const sa = Scope(Hooks, Sa).all_specs;
@@ -480,7 +486,7 @@ pub fn View(comptime Hooks: type, comptime scopes: []const type) type {
             return resolveShortTables(&tables, c);
         }
 
-        pub fn bind(ptrs: Ptrs(scopes), scope_idx: usize, local_id: usize, negated: bool, value: ?[]const u8) ParseError!void {
+        pub fn bind(ptrs: Ptrs(scopes), scope_idx: u8, local_id: u16, negated: bool, value: ?[]const u8) ParseError!void {
             if (comptime scopes.len == 0) unreachable;
             switch (scope_idx) {
                 inline 0...scopes.len - 1 => |i| {

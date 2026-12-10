@@ -29,6 +29,14 @@ pub const Diagnostics = struct {
     command_buf: [max_command_depth][]const u8 = undefined,
     command_len: usize = 0,
 
+    /// Reset diagnostic fields before a parse without overwriting `command_buf`.
+    pub fn reset(self: *Diagnostics) void {
+        self.arg_index = null;
+        self.option = null;
+        self.value = null;
+        self.command_len = 0;
+    }
+
     /// Commands entered before parsing stopped, outermost first, as typed. On
     /// `error.Help` pass this to `CommandParser.printUsage` to show the active command.
     pub fn commandPath(self: *const Diagnostics) []const []const u8 {

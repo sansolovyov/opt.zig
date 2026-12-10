@@ -105,13 +105,17 @@ pub const Positionals = struct {
     }
 };
 
-fn Found(comptime commands: anytype) type {
-    if (commandNames(commands).len == 0) return void;
-    return struct {
-        command: CommandUnion(commands),
-        name: []const u8,
-        index: usize,
-    };
+pub const Found = struct {
+    name: []const u8,
+    index: usize,
+};
+
+fn OutCommand(comptime commands: anytype) type {
+    return if (commandNames(commands).len > 0) *CommandUnion(commands) else void;
+}
+
+fn LevelResult(comptime commands: anytype) type {
+    return if (commandNames(commands).len > 0) Found else void;
 }
 
 fn fail(diag: ?*Diagnostics, index: ?usize, option: ?errors.OptionName, value: ?[]const u8, err: ParseError) ParseError {
@@ -123,8 +127,18 @@ fn fail(diag: ?*Diagnostics, index: ?usize, option: ?errors.OptionName, value: ?
     return err;
 }
 
+fn failOption(diag: ?*Diagnostics, sc: *const scanner.ArgScanner, value: ?[]const u8, err: ParseError) ParseError {
+    if (diag) |d| {
+        d.arg_index = sc.token_index;
+        d.option = sc.optionName();
+        d.value = value;
+    }
+    return err;
+}
+
 /// Parse one level: options visible in `scopes` and positionals until the args end or,
 /// when `commands` is non-empty, until a command name hands off to the next level.
+/// Initializes the matched command variant directly into `out_command`.
 pub fn parseLevel(
     comptime Hooks: type,
     comptime scopes: []const type,
@@ -133,7 +147,8 @@ pub fn parseLevel(
     sc: *scanner.ArgScanner,
     positionals: *Positionals,
     diag: ?*Diagnostics,
-) ParseError!Found(commands) {
+    out_command: OutCommand(commands),
+) ParseError!LevelResult(commands) {
     const V = options.View(Hooks, scopes);
     const has_commands = comptime commandNames(commands).len > 0;
     const Union = if (has_commands) CommandUnion(commands) else void;
@@ -141,17 +156,17 @@ pub fn parseLevel(
     while (sc.next(V.resolver)) |token| switch (token) {
         .help => return ParseError.Help,
         .end_options => if (has_commands) return fail(diag, null, null, null, ParseError.MissingCommand),
-        .unknown => |u| return fail(diag, u.index, u.name, null, ParseError.UnknownOption),
-        .option => |o| V.bind(ptrs, o.scope, o.id, o.negated, o.value) catch |e| return fail(diag, o.index, o.name, o.value, e),
+        .unknown => return failOption(diag, sc, null, ParseError.UnknownOption),
+        .option => |o| V.bind(ptrs, o.scope, o.id, o.negated, o.value) catch |e| return failOption(diag, sc, o.value, e),
         .positional => |p| if (!has_commands) {
             positionals.append(p.value) catch |e| return fail(diag, p.index, null, p.value, e);
         } else {
             inline for (comptime commandNames(commands)) |name| {
                 if (options.matchSpelling(comptime options.isStrictKebab(Hooks), comptime options.kebab(name), p.value)) {
                     if (diag) |d| d.pushCommand(p.value);
-                    const command = try parseCommand(Hooks, scopes, @field(commands, name), ptrs, sc, positionals, diag);
+                    out_command.* = @unionInit(Union, name, undefined);
+                    try parseCommand(Hooks, scopes, @field(commands, name), ptrs, sc, positionals, diag, &@field(out_command.*, name));
                     return .{
-                        .command = @unionInit(Union, name, command),
                         .name = p.value,
                         .index = p.index,
                     };
@@ -172,19 +187,17 @@ fn parseCommand(
     sc: *scanner.ArgScanner,
     positionals: *Positionals,
     diag: ?*Diagnostics,
-) ParseError!Payload(node) {
+    out: *Payload(node),
+) ParseError!void {
     const Opts = NodeOptions(node);
-    var opts: Opts = .{};
-    const child = childPtrs(scopes, Opts, ptrs, &opts);
     if (comptime !isBranch(node)) {
-        try parseLevel(Hooks, childScopes(scopes, Opts), .{}, child, sc, positionals, diag);
-        return opts;
+        out.* = .{};
+        const child = childPtrs(scopes, Opts, ptrs, out);
+        return parseLevel(Hooks, childScopes(scopes, Opts), .{}, child, sc, positionals, diag, {});
     }
-    const found = try parseLevel(Hooks, childScopes(scopes, Opts), node.commands, child, sc, positionals, diag);
-    return .{
-        .options = opts,
-        .command_name = found.name,
-        .command_index = found.index,
-        .command = found.command,
-    };
+    out.options = .{};
+    const child = childPtrs(scopes, Opts, ptrs, &out.options);
+    const found = try parseLevel(Hooks, childScopes(scopes, Opts), node.commands, child, sc, positionals, diag, &out.command);
+    out.command_name = found.name;
+    out.command_index = found.index;
 }
