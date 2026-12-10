@@ -47,6 +47,11 @@ pub fn Multi(comptime Elem: type, comptime capacity: usize) type {
     return options.Multi(Elem, capacity);
 }
 
+/// Tuple of mutable pointers matching `scopes`, passed to `parseScopes` / `parseScopesWith`.
+pub fn Ptrs(comptime scopes: []const type) type {
+    return options.Ptrs(scopes);
+}
+
 /// Parse one option value the way `parseWith(T, Hooks, ...)` would. Useful to share the
 /// exact CLI value rules with other config sources.
 pub fn parseValue(comptime T: type, comptime Hooks: type, text: []const u8) ParseError!T {
@@ -63,14 +68,26 @@ pub fn parse(comptime T: type, opts: *T, args: []const []const u8, positionals_b
 ///
 ///   pub fn isScalar(comptime T: type) bool          // T is a leaf value, not a nested section
 ///   pub fn decodeScalar(comptime T: type, text: []const u8) !?T
+///   pub const strict_kebab: bool = false;           // reject `_` in long options and commands
 ///
 /// `decodeScalar` is tried first for every value type; null falls back to built-in parsing
 /// (an error for types marked by `isScalar`). Field `meta.parse` still wins over hooks.
 pub fn parseWith(comptime T: type, comptime Hooks: type, opts: *T, args: []const []const u8, positionals_buf: [][]const u8, diag: ?*Diagnostics) ParseError![]const []const u8 {
+    return parseScopesWith(&.{T}, Hooks, .{opts}, args, positionals_buf, diag);
+}
+
+/// Parse args into multiple option structs together (e.g. `&.{ Global, Control, Config }`),
+/// validating that option names and short flags are unambiguous across all scopes.
+pub fn parseScopes(comptime scopes: []const type, ptrs: Ptrs(scopes), args: []const []const u8, positionals_buf: [][]const u8, diag: ?*Diagnostics) ParseError![]const []const u8 {
+    return parseScopesWith(scopes, NoHooks, ptrs, args, positionals_buf, diag);
+}
+
+/// Like `parseScopes`, with custom scalar hooks.
+pub fn parseScopesWith(comptime scopes: []const type, comptime Hooks: type, ptrs: Ptrs(scopes), args: []const []const u8, positionals_buf: [][]const u8, diag: ?*Diagnostics) ParseError![]const []const u8 {
     if (diag) |d| d.* = .{};
     var sc = scanner.ArgScanner.init(args);
     var positionals: parser.Positionals = .{ .buf = positionals_buf };
-    try parser.parseLevel(Hooks, &.{T}, .{}, .{opts}, &sc, &positionals, diag);
+    try parser.parseLevel(Hooks, scopes, .{}, ptrs, &sc, &positionals, diag);
     return positionals.slice();
 }
 
@@ -81,7 +98,17 @@ pub fn printUsage(comptime T: type, w: *std.Io.Writer) std.Io.Writer.Error!void 
 
 /// Print help for an option struct parsed with `parseWith(T, Hooks, ...)`.
 pub fn printUsageWith(comptime T: type, comptime Hooks: type, w: *std.Io.Writer) std.Io.Writer.Error!void {
-    return w.writeAll(comptime usage.optionsHelp(T, Hooks));
+    return printUsageScopesWith(&.{T}, Hooks, w);
+}
+
+/// Print help for multiple option structs parsed together with `parseScopes`.
+pub fn printUsageScopes(comptime scopes: []const type, w: *std.Io.Writer) std.Io.Writer.Error!void {
+    return printUsageScopesWith(scopes, NoHooks, w);
+}
+
+/// Print help for multiple option structs parsed together with `parseScopesWith`.
+pub fn printUsageScopesWith(comptime scopes: []const type, comptime Hooks: type, w: *std.Io.Writer) std.Io.Writer.Error!void {
+    return w.writeAll(comptime usage.scopesHelp(scopes, Hooks));
 }
 
 /// Parser for global options plus one or more command levels:
@@ -139,7 +166,7 @@ pub fn CommandParser(comptime spec: anytype) type {
         fn printNode(comptime commands: anytype, comptime prefix: []const []const u8, path: []const []const u8, w: *std.Io.Writer) PrintError!void {
             if (path.len == 0) return w.writeAll(comptime usage.commandHelp(spec, Hooks, prefix));
             inline for (comptime parser.commandNames(commands)) |name| {
-                if (options.spellingMatches(name, path[0])) {
+                if (options.matchSpelling(Hooks, name, path[0])) {
                     const node = @field(commands, name);
                     const here = prefix ++ &[_][]const u8{name};
                     if (comptime parser.isBranch(node)) return printNode(node.commands, here, path[1..], w);
@@ -1543,4 +1570,302 @@ test "help columns widen for long option names" {
     const col = std.mem.indexOf(u8, long_line, "(default").?;
     const short_line_start = std.mem.indexOf(u8, output, "      --short <u8>").?;
     try std.testing.expectEqualStrings("(default: 2)", output[short_line_start + col ..][0..12]);
+}
+
+test "meta skip excludes fields, unsupported types, and sections" {
+    const Internal = struct {
+        raw: [8]u8 = @splat(0),
+        ptr: ?*u8 = null,
+    };
+    const Opts = struct {
+        port: u16 = 8080,
+        secret: []const u8 = "hidden",
+        buf: [16]u8 = @splat(0),
+        internal: Internal = .{},
+        opt_internal: ?Internal = null,
+        help: bool = false,
+        kept: bool = false,
+
+        pub const meta = .{
+            .secret = .{ .skip = true },
+            .buf = .{ .skip = true },
+            .internal = .{ .skip = true },
+            .opt_internal = .{ .skip = true },
+            .help = .{ .skip = true },
+            .kept = .{ .skip = false, .short = 'k' },
+        };
+    };
+
+    var opts = Opts{};
+    try parseNoPositionals(Opts, &opts, &.{ "--port", "9000", "-k" });
+    try std.testing.expectEqual(@as(u16, 9000), opts.port);
+    try std.testing.expect(opts.kept);
+
+    try std.testing.expectError(error.UnknownOption, parseNoPositionals(Opts, &opts, &.{ "--secret", "x" }));
+    try std.testing.expectError(error.UnknownOption, parseNoPositionals(Opts, &opts, &.{ "--internal-raw", "x" }));
+    try std.testing.expectError(error.Help, parseNoPositionals(Opts, &opts, &.{"--help"}));
+
+    var buf: [512]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&buf);
+    try printUsage(Opts, &writer);
+    const output = writer.buffered();
+    try std.testing.expect(std.mem.indexOf(u8, output, "--port <u16>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, output, "-k, --kept") != null);
+    try std.testing.expect(std.mem.indexOf(u8, output, "--secret") == null);
+    try std.testing.expect(std.mem.indexOf(u8, output, "--buf") == null);
+    try std.testing.expect(std.mem.indexOf(u8, output, "--internal") == null);
+}
+
+test "meta_only opt-in mode parses only fields listed in meta" {
+    const Internal = struct {
+        slots: [4]u32 = @splat(0),
+    };
+    const Stream = struct {
+        bitrate: u32 = 2000,
+        scratch: [4]u8 = @splat(0),
+
+        pub const meta_only = true;
+        pub const meta = .{
+            .bitrate = .{ .help = "Bitrate" },
+        };
+    };
+    const Opts = struct {
+        port: u16 = 8080,
+        internal_array: [32]u8 = @splat(0),
+        internal_struct: Internal = .{},
+        opt_struct: ?Internal = null,
+        stream: Stream = .{},
+        unlisted_scalar: u32 = 1,
+        disabled: bool = false,
+
+        pub const meta_only = true;
+        pub const meta = .{
+            .port = .{ .short = 'p' },
+            .stream = .{},
+            .disabled = .{ .skip = true },
+        };
+    };
+
+    var opts = Opts{};
+    try parseNoPositionals(Opts, &opts, &.{ "-p", "1234", "--stream-bitrate", "5000" });
+    try std.testing.expectEqual(@as(u16, 1234), opts.port);
+    try std.testing.expectEqual(@as(u32, 5000), opts.stream.bitrate);
+
+    try std.testing.expectError(error.UnknownOption, parseNoPositionals(Opts, &opts, &.{ "--unlisted-scalar", "2" }));
+    try std.testing.expectError(error.UnknownOption, parseNoPositionals(Opts, &opts, &.{"--disabled"}));
+    try std.testing.expectError(error.UnknownOption, parseNoPositionals(Opts, &opts, &.{ "--stream-scratch", "x" }));
+
+    var buf: [512]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&buf);
+    try printUsage(Opts, &writer);
+    const output = writer.buffered();
+    try std.testing.expect(std.mem.indexOf(u8, output, "-p, --port <u16>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, output, "--stream-bitrate <u32>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, output, "unlisted") == null);
+    try std.testing.expect(std.mem.indexOf(u8, output, "disabled") == null);
+    try std.testing.expect(std.mem.indexOf(u8, output, "scratch") == null);
+
+    // meta_only with no meta decl yields an empty option set.
+    const Empty = struct {
+        hidden: [4]u8 = @splat(0),
+        pub const meta_only = true;
+    };
+    var empty = Empty{};
+    var pos: [1][]const u8 = undefined;
+    const rest = try parse(Empty, &empty, &.{"pos"}, &pos, null);
+    try std.testing.expectEqual(@as(usize, 1), rest.len);
+    try std.testing.expectError(error.UnknownOption, parseNoPositionals(Empty, &empty, &.{ "--hidden", "x" }));
+}
+
+test "meta name renames long options and sections" {
+    const Control = struct {
+        bind_addr: []const u8 = "127.0.0.1:8080",
+        enable_tls: bool = false,
+
+        pub const meta = .{
+            .bind_addr = .{ .name = "bind", .short = 'b', .help = "Control bind address" },
+            .enable_tls = .{ .name = "tls" },
+        };
+    };
+    const Flat = struct {
+        threads: u8 = 4,
+    };
+    const Opts = struct {
+        listen_addr: []const u8 = "0.0.0.0:9000",
+        control_server: Control = .{ .bind_addr = "0.0.0.0:8081" },
+        flat_section: Flat = .{ .threads = 8 },
+
+        pub const meta = .{
+            .listen_addr = .{ .name = "bind", .help = "Main bind address" },
+            .control_server = .{ .name = "ctrl" },
+            .flat_section = .{ .name = "" },
+        };
+    };
+
+    var opts = Opts{};
+    try parseNoPositionals(Opts, &opts, &.{
+        "--bind",      "10.0.0.1:1",
+        "--ctrl-bind", "10.0.0.2:2",
+        "--ctrl-tls",  "--threads",
+        "2",
+    });
+    try std.testing.expectEqualStrings("10.0.0.1:1", opts.listen_addr);
+    try std.testing.expectEqualStrings("10.0.0.2:2", opts.control_server.bind_addr);
+    try std.testing.expect(opts.control_server.enable_tls);
+    try std.testing.expectEqual(@as(u8, 2), opts.flat_section.threads);
+
+    // Negation and short flag still work with renamed fields.
+    try parseNoPositionals(Opts, &opts, &.{ "-b", "10.0.0.3:3", "--no-ctrl-tls" });
+    try std.testing.expectEqualStrings("10.0.0.3:3", opts.control_server.bind_addr);
+    try std.testing.expect(!opts.control_server.enable_tls);
+
+    // Original field names are not accepted once renamed.
+    try std.testing.expectError(error.UnknownOption, parseNoPositionals(Opts, &opts, &.{ "--listen-addr", "x" }));
+    try std.testing.expectError(error.UnknownOption, parseNoPositionals(Opts, &opts, &.{ "--control-server-bind", "x" }));
+    try std.testing.expectError(error.UnknownOption, parseNoPositionals(Opts, &opts, &.{ "--ctrl-bind-addr", "x" }));
+    try std.testing.expectError(error.UnknownOption, parseNoPositionals(Opts, &opts, &.{ "--flat-section-threads", "1" }));
+
+    var buf: [1024]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&buf);
+    try printUsage(Opts, &writer);
+    const output = writer.buffered();
+    try std.testing.expect(std.mem.indexOf(u8, output, "--bind <str>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, output, "Main bind address (default: 0.0.0.0:9000)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, output, "-b, --ctrl-bind <str>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, output, "Control bind address (default: 0.0.0.0:8081)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, output, "--ctrl-tls\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, output, "--threads <u8>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, output, "(default: 8)") != null);
+}
+
+test "parseScopesWith and printUsageScopesWith span multiple structs" {
+    const Global = struct {
+        config_path: ?[]const u8 = null,
+        verbose: bool = false,
+
+        pub const meta = .{
+            .config_path = .{ .name = "config", .short = 'c', .help = "Config file" },
+            .verbose = .{ .short = 'v', .help = "Verbose logging" },
+        };
+        pub const about = .{ .name = "starxpyw", .desc = "Multi-scope demo" };
+    };
+    const Control = struct {
+        bind_addr: ?TestEndpoint = null,
+        auth: bool = true,
+
+        pub const meta = .{
+            .bind_addr = .{ .name = "bind", .short = 'b', .help = "Control endpoint" },
+        };
+    };
+    const Config = struct {
+        fps: u32 = 30,
+        orient: TestOrientation = .none,
+        internal_buf: [16]u8 = @splat(0),
+
+        pub const meta = .{
+            .internal_buf = .{ .skip = true },
+        };
+    };
+
+    var global: Global = .{};
+    var control: Control = .{};
+    var config: Config = .{ .fps = 60 }; // pre-filled from config file
+    var pos_buf: [4][]const u8 = undefined;
+    var diag: Diagnostics = .{};
+
+    const rest = try parseScopesWith(
+        &.{ Global, Control, Config },
+        TestHooks,
+        .{ &global, &control, &config },
+        &.{ "-vb", "127.0.0.1:9000", "--config", "app.kdl", "--no-auth", "--orient", "90", "input.raw" },
+        &pos_buf,
+        &diag,
+    );
+    try std.testing.expect(global.verbose);
+    try std.testing.expectEqualStrings("app.kdl", global.config_path.?);
+    try std.testing.expectEqualStrings("127.0.0.1", control.bind_addr.?.host);
+    try std.testing.expectEqual(@as(u16, 9000), control.bind_addr.?.port);
+    try std.testing.expect(!control.auth);
+    try std.testing.expectEqual(@as(u32, 60), config.fps);
+    try std.testing.expectEqual(TestOrientation.rot90, config.orient);
+    try std.testing.expectEqual(@as(usize, 1), rest.len);
+    try std.testing.expectEqualStrings("input.raw", rest[0]);
+
+    // Diagnostics report errors from any scope.
+    try std.testing.expectError(
+        error.InvalidValue,
+        parseScopesWith(&.{ Global, Control, Config }, TestHooks, .{ &global, &control, &config }, &.{ "--fps", "fast" }, &pos_buf, &diag),
+    );
+    try std.testing.expectEqual(@as(?usize, 0), diag.arg_index);
+    try std.testing.expectEqualStrings("fast", diag.value.?);
+
+    // parseScopes works with NoHooks too.
+    var g2: Global = .{};
+    var c2: struct { port: u16 = 1 } = .{};
+    const rest2 = try parseScopes(&.{ Global, @TypeOf(c2) }, .{ &g2, &c2 }, &.{ "-v", "--port", "2", "pos" }, &pos_buf, null);
+    try std.testing.expect(g2.verbose);
+    try std.testing.expectEqual(@as(u16, 2), c2.port);
+    try std.testing.expectEqual(@as(usize, 1), rest2.len);
+
+    // Empty scopes still handle --help and positionals.
+    const empty_rest = try parseScopes(&.{}, .{}, &.{"arg"}, &pos_buf, null);
+    try std.testing.expectEqual(@as(usize, 1), empty_rest.len);
+    try std.testing.expectError(error.Help, parseScopes(&.{}, .{}, &.{"--help"}, &pos_buf, null));
+
+    // printUsageScopesWith renders about + all scopes + help.
+    var buf: [2048]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&buf);
+    try printUsageScopesWith(&.{ Global, Control, Config }, TestHooks, &writer);
+    const output = writer.buffered();
+    try std.testing.expect(std.mem.startsWith(u8, output, "starxpyw - Multi-scope demo\n\nOptions:\n"));
+    try std.testing.expect(std.mem.indexOf(u8, output, "-c, --config <str>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, output, "-b, --bind <TestEndpoint>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, output, "--fps <u32>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, output, "--internal-buf") == null);
+    try std.testing.expect(std.mem.indexOf(u8, output, "-h, --help") != null);
+}
+
+test "Hooks.strict_kebab rejects underscore option and command spellings" {
+    const StrictHooks = struct {
+        pub const strict_kebab = true;
+    };
+    const Opts = struct {
+        dry_run: bool = false,
+        stream: struct { day_fps: u32 = 30 } = .{},
+        bind_addr: []const u8 = "",
+
+        pub const meta = .{
+            .bind_addr = .{ .name = "bind_host" },
+        };
+    };
+
+    var opts = Opts{};
+    try parseWithNoPositionals(Opts, StrictHooks, &opts, &.{ "--dry-run", "--stream-day-fps", "60", "--bind-host", "127.0.0.1" });
+    try std.testing.expect(opts.dry_run);
+    try std.testing.expectEqual(@as(u32, 60), opts.stream.day_fps);
+    try std.testing.expectEqualStrings("127.0.0.1", opts.bind_addr);
+
+    try parseWithNoPositionals(Opts, StrictHooks, &opts, &.{"--no-dry-run"});
+    try std.testing.expect(!opts.dry_run);
+
+    try std.testing.expectError(error.UnknownOption, parseWithNoPositionals(Opts, StrictHooks, &opts, &.{"--dry_run"}));
+    try std.testing.expectError(error.UnknownOption, parseWithNoPositionals(Opts, StrictHooks, &opts, &.{"--no_dry-run"}));
+    try std.testing.expectError(error.UnknownOption, parseWithNoPositionals(Opts, StrictHooks, &opts, &.{"--no-dry_run"}));
+    try std.testing.expectError(error.UnknownOption, parseWithNoPositionals(Opts, StrictHooks, &opts, &.{ "--stream_day_fps", "10" }));
+    try std.testing.expectError(error.UnknownOption, parseWithNoPositionals(Opts, StrictHooks, &opts, &.{ "--bind_host", "x" }));
+
+    const Cli = CommandParser(.{
+        .global = struct { log_level: u8 = 0 },
+        .hooks = StrictHooks,
+        .commands = .{ .dry_run = struct {} },
+    });
+    var pos: [1][]const u8 = undefined;
+    _ = try parseCli(Cli, &.{ "--log-level", "1", "dry-run" }, &pos);
+    try std.testing.expectError(error.UnknownOption, parseCli(Cli, &.{ "--log_level", "1", "dry-run" }, &pos));
+    try std.testing.expectError(error.UnknownCommand, parseCli(Cli, &.{"dry_run"}, &pos));
+
+    var buf: [512]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&buf);
+    try Cli.printUsage(&.{"dry-run"}, &writer);
+    try std.testing.expectError(error.UnknownCommand, Cli.printUsage(&.{"dry_run"}, &writer));
 }

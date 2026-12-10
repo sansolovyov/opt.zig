@@ -13,11 +13,13 @@ const ParseError = errors.ParseError;
 /// `Hooks` mirrors kdl.zig decode options for custom scalar types:
 ///   pub fn isScalar(comptime T: type) bool
 ///   pub fn decodeScalar(comptime T: type, text: []const u8) !?T
-/// Both are optional.
+///   pub const strict_kebab: bool = false;
+/// All declarations are optional.
 pub const NoHooks = struct {};
 
 /// Keys an option's `meta` entry may declare.
-const meta_keys = [_][]const u8{ "short", "help", "parse", "flag_value", "no_value" };
+const meta_keys = [_][]const u8{ "name", "short", "help", "parse", "flag_value", "no_value", "skip" };
+const section_forbidden_meta_keys = [_][]const u8{ "short", "help", "flag_value", "no_value" };
 
 /// How an option binds argv text to its field.
 pub const Kind = enum {
@@ -68,6 +70,7 @@ pub fn specs(comptime T: type, comptime Hooks: type) []const Spec {
         if (@hasDecl(Hooks, "isScalar") and !@hasDecl(Hooks, "decodeScalar")) {
             @compileError("hooks declare isScalar but not decodeScalar: " ++ @typeName(Hooks));
         }
+        _ = isStrictKebab(Hooks);
         return collect(T, Hooks, "", &.{});
     }
 }
@@ -75,21 +78,34 @@ pub fn specs(comptime T: type, comptime Hooks: type) []const Spec {
 fn collect(comptime T: type, comptime Hooks: type, comptime prefix: []const u8, comptime parents: []const []const u8) []const Spec {
     comptime {
         validateMetaEntries(T);
+        const meta_only = isMetaOnly(T);
         var out: []const Spec = &.{};
         const info = @typeInfo(T).@"struct";
         for (info.field_names, info.field_types) |field_name, F| {
+            if (isSkipped(T, field_name)) continue;
+            if (meta_only and !hasMetaEntry(T, field_name)) continue;
+
             if (!hasMeta(T, field_name, "parse") and isSection(F, Hooks)) {
-                for (meta_keys) |key| {
+                for (section_forbidden_meta_keys) |key| {
                     if (hasMeta(T, field_name, key)) {
                         @compileError("meta ." ++ key ++ " is not allowed on nested option struct " ++ @typeName(T) ++ "." ++ field_name);
                     }
                 }
-                out = out ++ collect(F, Hooks, prefix ++ field_name ++ "_", parents ++ .{@as([]const u8, field_name)});
+                const section_prefix = if (metaName(T, field_name)) |custom| blk: {
+                    if (custom.len == 0) break :blk prefix;
+                    validateOptionName(T, field_name, custom);
+                    break :blk prefix ++ custom ++ "_";
+                } else prefix ++ field_name ++ "_";
+                out = out ++ collect(F, Hooks, section_prefix, parents ++ .{@as([]const u8, field_name)});
             } else {
                 if (@typeInfo(F) == .optional and isSection(@typeInfo(F).optional.child, Hooks)) {
                     @compileError("optional nested option structs are not supported: " ++ @typeName(T) ++ "." ++ field_name);
                 }
-                out = out ++ .{makeSpec(T, Hooks, prefix ++ field_name, parents, field_name)};
+                const local_name = if (metaName(T, field_name)) |custom| blk: {
+                    validateOptionName(T, field_name, custom);
+                    break :blk custom;
+                } else field_name;
+                out = out ++ .{makeSpec(T, Hooks, prefix ++ local_name, parents, field_name)};
             }
         }
         return out;
@@ -106,7 +122,51 @@ fn validateMetaEntries(comptime T: type) void {
             for (meta_keys) |known| {
                 if (std.mem.eql(u8, key, known)) break;
             } else @compileError("unknown meta key ." ++ key ++ " on " ++ @typeName(T) ++ "." ++ field_name ++
-                "; expected short, help, parse, flag_value, or no_value");
+                "; expected name, short, help, parse, flag_value, no_value, or skip");
+        }
+    }
+}
+
+fn isMetaOnly(comptime T: type) bool {
+    if (!@hasDecl(T, "meta_only")) return false;
+    if (@TypeOf(T.meta_only) != bool) {
+        @compileError("meta_only must be a bool on " ++ @typeName(T));
+    }
+    return T.meta_only;
+}
+
+fn isSkipped(comptime T: type, comptime field_name: []const u8) bool {
+    if (!hasMeta(T, field_name, "skip")) return false;
+    const skip = metaValue(T, field_name, "skip");
+    if (@TypeOf(skip) != bool) {
+        @compileError("meta .skip must be a bool on " ++ @typeName(T) ++ "." ++ field_name);
+    }
+    if (skip) {
+        for (meta_keys) |key| {
+            if (!std.mem.eql(u8, key, "skip") and hasMeta(T, field_name, key)) {
+                @compileError("meta ." ++ key ++ " is not allowed with .skip = true on " ++ @typeName(T) ++ "." ++ field_name);
+            }
+        }
+    }
+    return skip;
+}
+
+fn metaName(comptime Owner: type, comptime field_name: []const u8) ?[]const u8 {
+    if (!hasMeta(Owner, field_name, "name")) return null;
+    const name: []const u8 = metaValue(Owner, field_name, "name");
+    return name;
+}
+
+fn validateOptionName(comptime Owner: type, comptime field_name: []const u8, comptime name: []const u8) void {
+    if (name.len == 0) {
+        @compileError("meta .name must not be empty on " ++ @typeName(Owner) ++ "." ++ field_name);
+    }
+    if (name[0] == '-') {
+        @compileError("meta .name must not start with '-' on " ++ @typeName(Owner) ++ "." ++ field_name);
+    }
+    for (name) |c| {
+        if (c == '=' or c <= ' ') {
+            @compileError("invalid character in meta .name on " ++ @typeName(Owner) ++ "." ++ field_name);
         }
     }
 }
@@ -173,14 +233,34 @@ pub fn isCustomScalar(comptime T: type, comptime Hooks: type) bool {
     return false;
 }
 
-fn hasMeta(comptime Owner: type, comptime field: []const u8, comptime key: []const u8) bool {
+pub fn isStrictKebab(comptime Hooks: type) bool {
+    if (comptime @hasDecl(Hooks, "strict_kebab")) {
+        if (@TypeOf(Hooks.strict_kebab) != bool) {
+            @compileError("hooks strict_kebab must be a bool: " ++ @typeName(Hooks));
+        }
+        return Hooks.strict_kebab;
+    }
+    return false;
+}
+
+fn hasMetaEntry(comptime Owner: type, comptime field: []const u8) bool {
     if (!@hasDecl(Owner, "meta")) return false;
-    if (!@hasField(@TypeOf(Owner.meta), field)) return false;
+    return @hasField(@TypeOf(Owner.meta), field);
+}
+
+fn hasMeta(comptime Owner: type, comptime field: []const u8, comptime key: []const u8) bool {
+    if (!hasMetaEntry(Owner, field)) return false;
     return @hasField(@TypeOf(@field(Owner.meta, field)), key);
 }
 
 fn metaValue(comptime Owner: type, comptime field: []const u8, comptime key: []const u8) @TypeOf(@field(@field(Owner.meta, field), key)) {
     return @field(@field(Owner.meta, field), key);
+}
+
+/// Match an option or command spelling against `text`, honoring `Hooks.strict_kebab`.
+pub fn matchSpelling(comptime Hooks: type, comptime ident: []const u8, text: []const u8) bool {
+    if (comptime isStrictKebab(Hooks)) return std.mem.eql(u8, comptime kebab(ident), text);
+    return spellingMatches(ident, text);
 }
 
 /// `-` and `_` are interchangeable, so `dry-run` and `dry_run` both match `dry_run`.
@@ -226,6 +306,7 @@ pub fn View(comptime Hooks: type, comptime scopes: []const type) type {
         fn collectView() []const Spec {
             comptime {
                 @setEvalBranchQuota(1_000_000);
+                _ = isStrictKebab(Hooks);
                 var out: []const Spec = &.{};
                 for (scopes, 0..) |S, scope| {
                     for (specs(S, Hooks)) |spec| {
@@ -244,13 +325,14 @@ pub fn View(comptime Hooks: type, comptime scopes: []const type) type {
         pub fn resolveLong(_: @This(), text: []const u8) ?scanner.Match {
             if (spellingMatches("help", text)) return .help;
             inline for (all, 0..) |s, id| {
-                if (spellingMatches(s.name, text)) return .{ .option = .{ .id = id, .mode = s.mode } };
+                if (matchSpelling(Hooks, s.name, text)) return .{ .option = .{ .id = id, .mode = s.mode } };
             }
             // A full name always wins; `no-x` is a negation only when nothing is named `no_x`.
-            if (text.len > 3 and text[0] == 'n' and text[1] == 'o' and isSeparator(text[2])) {
+            const neg_sep = if (comptime isStrictKebab(Hooks)) text.len > 3 and text[2] == '-' else text.len > 3 and isSeparator(text[2]);
+            if (neg_sep and text[0] == 'n' and text[1] == 'o') {
                 inline for (all, 0..) |s, id| {
                     if (comptime s.negatable) {
-                        if (spellingMatches(s.name, text[3..])) return .{ .option = .{ .id = id, .negated = true, .mode = .none } };
+                        if (matchSpelling(Hooks, s.name, text[3..])) return .{ .option = .{ .id = id, .negated = true, .mode = .none } };
                     }
                 }
             }

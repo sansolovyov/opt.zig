@@ -13,18 +13,27 @@ const help_entry = Entry{ .left = "-h, --help", .right = "Show this help" };
 /// Help column for option tables: at least 28 wide, wider when a name needs it.
 const min_option_width = 28;
 
-/// Help text for a single option struct, as printed by `printUsage`.
-pub fn optionsHelp(comptime T: type, comptime Hooks: type) []const u8 {
+/// Help text for one or more option structs parsed together, as printed by `printUsage`
+/// and `printUsageScopes`.
+pub fn scopesHelp(comptime scopes: []const type, comptime Hooks: type) []const u8 {
     comptime {
         @setEvalBranchQuota(1_000_000);
+        _ = options.View(Hooks, scopes).all;
         var out: []const u8 = "";
-        if (@hasDecl(T, "about")) {
-            out = out ++ T.about.name;
-            if (@hasField(@TypeOf(T.about), "desc")) out = out ++ " - " ++ T.about.desc;
-            out = out ++ "\n\n";
-            if (@hasField(@TypeOf(T.about), "usage")) out = out ++ T.about.usage ++ "\n";
+        if (scopes.len > 0 and @hasDecl(scopes[0], "about")) {
+            const about = scopes[0].about;
+            if (@hasField(@TypeOf(about), "name")) {
+                out = out ++ about.name;
+                if (@hasField(@TypeOf(about), "desc")) out = out ++ " - " ++ about.desc;
+                out = out ++ "\n\n";
+            } else if (@hasField(@TypeOf(about), "desc")) {
+                out = out ++ about.desc ++ "\n\n";
+            }
+            if (@hasField(@TypeOf(about), "usage")) out = out ++ about.usage ++ "\n";
         }
-        const entries = optionEntries(T, Hooks) ++ &[_]Entry{help_entry};
+        var entries: []const Entry = &.{};
+        for (scopes) |S| entries = entries ++ optionEntries(S, Hooks);
+        entries = entries ++ &[_]Entry{help_entry};
         return out ++ "Options:\n" ++ table(entries, optionWidth(entries));
     }
 }

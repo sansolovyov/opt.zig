@@ -146,7 +146,7 @@ pub fn parseLevel(
             positionals.append(p.value) catch |e| return fail(diag, p.index, null, p.value, e);
         } else {
             inline for (comptime commandNames(commands)) |name| {
-                if (options.spellingMatches(name, p.value)) {
+                if (options.matchSpelling(Hooks, name, p.value)) {
                     if (diag) |d| d.pushCommand(p.value);
                     const command = try parseCommand(Hooks, scopes, @field(commands, name), ptrs, sc, positionals, diag);
                     return .{

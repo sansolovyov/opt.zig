@@ -131,9 +131,26 @@ Global options are parsed into the caller's `global`, which may be pre-filled. T
 
 Like `parse`, with [custom scalar hooks](#custom-scalar-hooks). `CommandParser` takes the same hooks as `.hooks` in its spec.
 
+### `parseScopes(scopes, ptrs, args, positionals_buf, ?*Diagnostics) ![][]const u8` / `parseScopesWith(scopes, Hooks, ptrs, args, positionals_buf, ?*Diagnostics) ![][]const u8`
+
+Parse args into multiple option structs together without wrapping them in a single struct:
+
+```zig
+const pos = try opt.parseScopesWith(
+    &.{ Global, Control, Config },
+    Hooks,
+    .{ &global, &control, &config },
+    args,
+    &positionals_buf,
+    &diag,
+);
+```
+
+Option names, short flags, and `--no-*` negations are validated for uniqueness across all scopes at comptime.
+
 ### `printUsage(T, *std.Io.Writer) !void` / `printUsageWith(T, Hooks, *std.Io.Writer) !void`
 
-Print help text. The text is built at comptime; printing only writes it. Flush buffered writers after printing.
+Print help text. The text is built at comptime; printing only writes it. Flush buffered writers after printing. `printUsageScopes(scopes, writer)` and `printUsageScopesWith(scopes, Hooks, writer)` print combined help for multiple scopes (using `about` from the first scope, if present).
 
 ### `parseValue(T, Hooks, text) !T`
 
@@ -145,19 +162,24 @@ Fixed-capacity list for repeatable options. It is the only list type opt.zig rec
 
 ## Metadata
 
-Optional `meta` decl for short names, help text, and special behaviors:
+Optional `meta` decl for renaming, skipping, short names, help text, and special behaviors:
 
 ```zig
 pub const meta = .{
-    .output = .{ .short = 'o', .help = "Output file path" },
-    .count = .{ .help = "Number of iterations" },  // no short
+    .bind_addr = .{ .name = "bind", .short = 'b', .help = "Bind address" },
+    .count = .{ .help = "Number of iterations" },          // no short
     .compress = .{ .flag_value = .on, .no_value = .off },  // see below
+    .internal_buf = .{ .skip = true },                     // ignored by CLI parser
 };
 ```
 
-Valid keys are `short`, `help`, `parse`, `flag_value`, and `no_value`. Unknown keys, `meta` entries without a matching field, and duplicate long or short options are compile errors. `-h` and `--help` are reserved for help. `flag_value` is not allowed on flags (`bool`, `?bool`) or `Multi` lists. For `CommandParser`, options visible together (global options plus the current command's) must be unique; other commands may reuse spellings.
+Valid keys are `name`, `short`, `help`, `parse`, `flag_value`, `no_value`, and `skip`. Unknown keys, `meta` entries without a matching field, `.skip = true` combined with other keys, and duplicate long or short options are compile errors. `-h` and `--help` are reserved for help. `flag_value` is not allowed on flags (`bool`, `?bool`) or `Multi` lists. For `CommandParser`, options visible together (global options plus the current command's) must be unique; other commands may reuse spellings.
 
-Long names accept `-` and `_` interchangeably: `--dry-run` and `--dry_run` both set `dry_run`. The same holds for command names and enum values.
+- `.name = "bind"` renames a long option (and its `--no-*` negation) without changing the Zig field name. On a nested option struct, `.name` renames its prefix (or flattens it with `.name = ""`).
+- `.skip = true` excludes a field or nested struct completely (including unsupported types such as arrays or internal state).
+- `pub const meta_only = true;` on an option struct switches that struct to opt-in mode: only fields listed in its `meta` are exposed as CLI options.
+
+Long names accept `-` and `_` interchangeably: `--dry-run` and `--dry_run` both set `dry_run`. The same holds for command names and enum values. Set `pub const strict_kebab = true;` on `Hooks` to require `-` (reject `_`) in long options, `--no-*` negations, and command names.
 
 Optional `about` decl for program info (for `CommandParser`, `about.desc` on a command's options struct describes the command in help):
 
@@ -276,7 +298,7 @@ const Opts = struct {
 // --stream-thermal-bitrate 4000 --rs-yaw-sign -1
 ```
 
-Each section struct may declare its own `meta`. Help shows the effective default, so a parent default such as `rs: Rs = .{ .yaw_sign = -1 }` wins over `Rs`'s own default. Flattened names must be unique: `stream.thermal_bitrate` next to `stream.thermal.bitrate` is a compile error. A section field cannot take `short`, `flag_value`, or `no_value`. Optional sections (`?Section`) are not supported.
+Each section struct may declare its own `meta`. Help shows the effective default, so a parent default such as `rs: Rs = .{ .yaw_sign = -1 }` wins over `Rs`'s own default. Flattened names must be unique: `stream.thermal_bitrate` next to `stream.thermal.bitrate` is a compile error. A section field may use `name` (or `""` to flatten) and `skip`, but cannot take `short`, `help`, `flag_value`, or `no_value`. Optional sections (`?Section`) are not supported.
 
 ## Custom scalar hooks
 
