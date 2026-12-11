@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.4.4 - 2026-12-11
+
+- Replaced sparse 24-byte `SpellingTable.slots` arrays with dense 8-byte `LongEntry` tables, compact `u16` hash buckets, and packed name byte blobs (zero pointers/relocations), cutting `.rodata` spelling table size by ~7.8x on typical schemas.
+- Made `u64`/`i64` integer parsers lazy via type-deduplicated `BindFn` binders instead of an eager integer `switch` in `options.bindField`, eliminating unused `std.fmt.parseInt` instantiations in binaries without numeric (or signed) CLI options.
+- Shrunk `FieldDesc` from 40 B to 24 B by moving rare `no_value`/`flag_value` metadata into optional `FieldExtra`, deduplicated `probeLongSlots` in `Resolver.resolveLong`, and replaced `Writer.print` calls in `Diagnostics.write` / `OptionName.format` with direct `writeAll`/`writeByte`.
+
 ## v0.4.3 - 2026-12-11
 
 - Replaced code-unrolled per-field option binding (`inline` switch over all fields in a scope) with static `.rodata` `FieldDesc` tables and non-generic runtime scanning/binding (`ArgScanner.next`, `options.bindField`, `parser.parseOptionsRuntime`), reducing CLI-layer LLVM IR to O(1) with respect to option count and speeding up compilation on large schemas.
