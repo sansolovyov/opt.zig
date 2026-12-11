@@ -2616,3 +2616,113 @@ test "large 300-option struct with shared section prefixes scales across parse, 
     try std.testing.expect(std.mem.indexOf(u8, w.buffered(), "-f, --sub-force") != null);
     try std.testing.expect(std.mem.indexOf(u8, w.buffered(), "--stream-primary-ingest-ch-01 <u32>") != null);
 }
+
+test "FieldDesc table is static .rodata shared across Views and deduplicates BindFn by type" {
+    const Global = struct {
+        a: u16 = 1,
+        b: u16 = 2,
+        flag: bool = false,
+        opt_flag: ?bool = null,
+    };
+    const SubA = struct { x: u32 = 0 };
+    const SubB = struct { y: u32 = 0 };
+
+    const V1 = options.View(NoHooks, &.{ Global, SubA });
+    const V2 = options.View(NoHooks, &.{ Global, SubB });
+
+    try std.testing.expectEqual(V1.field_tables[0].ptr, V2.field_tables[0].ptr);
+    try std.testing.expectEqual(@as(usize, 4), V1.field_tables[0].len);
+    try std.testing.expectEqual(@offsetOf(Global, "a"), V1.field_tables[0][0].offset);
+    try std.testing.expectEqual(@offsetOf(Global, "b"), V1.field_tables[0][1].offset);
+    try std.testing.expectEqual(options.FieldKind.u16, V1.field_tables[0][0].kind);
+    try std.testing.expectEqual(options.FieldKind.flag_bool, V1.field_tables[0][2].kind);
+    try std.testing.expectEqual(options.FieldKind.flag_opt_bool, V1.field_tables[0][3].kind);
+
+    // With Hooks.decodeScalar, multiple fields of the same type share one BindFn pointer.
+    const H = struct {
+        pub fn decodeScalar(comptime T: type, text: []const u8) !?T {
+            if (T == u16 and std.mem.eql(u8, text, "http")) return 80;
+            return null;
+        }
+    };
+    const ScH = options.Scope(H, Global);
+    try std.testing.expectEqual(options.FieldKind.custom_fn, ScH.field_descs[0].kind);
+    try std.testing.expectEqual(options.FieldKind.custom_fn, ScH.field_descs[1].kind);
+    try std.testing.expectEqual(ScH.field_descs[0].bind_fn.?, ScH.field_descs[1].bind_fn.?);
+    try std.testing.expectEqual(options.FieldKind.flag_bool, ScH.field_descs[2].kind);
+
+    var g: Global = .{};
+    var pos: [2][]const u8 = undefined;
+    _ = try parseWith(Global, H, &g, &.{ "--a=http", "--b=8080", "--flag", "--no-opt-flag" }, &pos, null);
+    try std.testing.expectEqual(@as(u16, 80), g.a);
+    try std.testing.expectEqual(@as(u16, 8080), g.b);
+    try std.testing.expect(g.flag);
+    try std.testing.expectEqual(@as(?bool, false), g.opt_flag);
+}
+
+test "table-driven binder handles zero-sized scopes/fields, integer bounds, and exotic types" {
+    const Empty = struct {};
+    const OnlyEnum = enum { only };
+    const Opts = struct {
+        only: OnlyEnum = .only,
+        a_u8: u8 = 0,
+        a_i8: i8 = 0,
+        a_i16: i16 = 0,
+        a_i64: i64 = 0,
+        a_usize: usize = 0,
+        a_isize: isize = 0,
+        a_u12: u12 = 0,
+        opt_u8: ?u8 = null,
+        opt_i32: ?i32 = null,
+        opt_i16: ?i16 = null,
+        opt_f64: ?f64 = null,
+        tri_flag: ?bool = true,
+
+        pub const meta = .{
+            .tri_flag = .{ .no_value = @as(?bool, null) },
+        };
+    };
+
+    var empty: Empty = .{};
+    var o: Opts = .{};
+    var pos: [2][]const u8 = undefined;
+    var diag: Diagnostics = .{};
+
+    _ = try parseScopes(&.{ Empty, Opts }, .{ &empty, &o }, &.{
+        "--only=only",
+        "--a-u8=255",
+        "--a-i8=-128",
+        "--a-i16=-32768",
+        "--a-i64=-1000000000000",
+        "--a-usize=42",
+        "--a-isize=-42",
+        "--a-u12=4095",
+        "--opt-u8=7",
+        "--opt-i32=-9",
+        "--opt-i16=-11",
+        "--opt-f64=3.5",
+        "--no-tri-flag",
+    }, &pos, &diag);
+
+    try std.testing.expectEqual(OnlyEnum.only, o.only);
+    try std.testing.expectEqual(@as(u8, 255), o.a_u8);
+    try std.testing.expectEqual(@as(i8, -128), o.a_i8);
+    try std.testing.expectEqual(@as(i16, -32768), o.a_i16);
+    try std.testing.expectEqual(@as(i64, -1000000000000), o.a_i64);
+    try std.testing.expectEqual(@as(usize, 42), o.a_usize);
+    try std.testing.expectEqual(@as(isize, -42), o.a_isize);
+    try std.testing.expectEqual(@as(u12, 4095), o.a_u12);
+    try std.testing.expectEqual(@as(?u8, 7), o.opt_u8);
+    try std.testing.expectEqual(@as(?i32, -9), o.opt_i32);
+    try std.testing.expectEqual(@as(?i16, -11), o.opt_i16);
+    try std.testing.expectEqual(@as(?f64, 3.5), o.opt_f64);
+    try std.testing.expectEqual(@as(?bool, null), o.tri_flag);
+
+    // Overflow / underflow / invalid 1-tag enum
+    try std.testing.expectError(ParseError.InvalidValue, parse(Opts, &o, &.{"--a-u8=256"}, &pos, &diag));
+    try std.testing.expectError(ParseError.InvalidValue, parse(Opts, &o, &.{"--a-u8=-1"}, &pos, &diag));
+    try std.testing.expectError(ParseError.InvalidValue, parse(Opts, &o, &.{"--a-i8=-129"}, &pos, &diag));
+    try std.testing.expectError(ParseError.InvalidValue, parse(Opts, &o, &.{"--a-i8=128"}, &pos, &diag));
+    try std.testing.expectError(ParseError.InvalidValue, parse(Opts, &o, &.{"--a-u12=4096"}, &pos, &diag));
+    try std.testing.expectError(ParseError.InvalidValue, parse(Opts, &o, &.{"--only=other"}, &pos, &diag));
+}

@@ -291,6 +291,82 @@ pub fn CommandLookup(comptime Hooks: type, comptime commands: anytype) type {
     };
 }
 
+inline fn packScopePtrs(comptime scopes: []const type, ptrs: options.Ptrs(scopes)) [scopes.len][*]u8 {
+    var raw: [scopes.len][*]u8 = undefined;
+    inline for (scopes, 0..) |S, i| {
+        raw[i] = if (comptime @sizeOf(S) == 0) @ptrFromInt(16) else @ptrCast(ptrs[i]);
+    }
+    return raw;
+}
+
+/// Non-generic runtime parser for a scope set without subcommands.
+/// Compiled once regardless of how many option structs or fields exist.
+pub fn parseOptionsRuntime(
+    resolver: *const scanner.Resolver,
+    field_tables: []const []const options.FieldDesc,
+    scope_ptrs: []const [*]u8,
+    sc: *scanner.ArgScanner,
+    positionals: *Positionals,
+    diag: ?*Diagnostics,
+) ParseError!void {
+    while (sc.next(resolver)) |token| switch (token) {
+        .help => return ParseError.Help,
+        .end_options => {
+            const start_idx = sc.i;
+            const rem = sc.takeRemaining();
+            if (positionals.len + rem.len > positionals.buf.len) {
+                const bad = positionals.buf.len - positionals.len;
+                return fail(diag, start_idx + bad, null, rem[bad], ParseError.TooManyPositionals);
+            }
+            if (rem.len > 0) {
+                @memcpy(positionals.buf[positionals.len..][0..rem.len], rem);
+                positionals.len += rem.len;
+            }
+            return;
+        },
+        .unknown => return failOption(diag, sc.args, sc.token_index, sc.last_short, null, ParseError.UnknownOption),
+        .option => |o| {
+            const desc = &field_tables[o.scope][o.id];
+            options.bindField(scope_ptrs[o.scope], desc, o.negated, o.has_value, sc.value) catch |e|
+                return failOption(diag, sc.args, sc.token_index, sc.last_short, if (o.has_value) sc.value else null, e);
+        },
+        .positional => {
+            const pos_index = sc.token_index;
+            const pos_val = sc.args[pos_index];
+            positionals.append(pos_val) catch |e| return fail(diag, pos_index, null, pos_val, e);
+        },
+    };
+}
+
+/// Non-generic runtime parser for a command level: consumes options until a command
+/// positional is encountered, or fails with `MissingCommand`.
+fn parseUntilCommand(
+    resolver: *const scanner.Resolver,
+    field_tables: []const []const options.FieldDesc,
+    scope_ptrs: []const [*]u8,
+    sc: *scanner.ArgScanner,
+    diag: ?*Diagnostics,
+) ParseError!Found {
+    while (sc.next(resolver)) |token| switch (token) {
+        .help => return ParseError.Help,
+        .end_options => return fail(diag, null, null, null, ParseError.MissingCommand),
+        .unknown => return failOption(diag, sc.args, sc.token_index, sc.last_short, null, ParseError.UnknownOption),
+        .option => |o| {
+            const desc = &field_tables[o.scope][o.id];
+            options.bindField(scope_ptrs[o.scope], desc, o.negated, o.has_value, sc.value) catch |e|
+                return failOption(diag, sc.args, sc.token_index, sc.last_short, if (o.has_value) sc.value else null, e);
+        },
+        .positional => {
+            const pos_index = sc.token_index;
+            return .{
+                .name = sc.args[pos_index],
+                .index = pos_index,
+            };
+        },
+    };
+    return fail(diag, null, null, null, ParseError.MissingCommand);
+}
+
 /// Parse one level: options visible in `scopes` and positionals until the args end or,
 /// when `commands` is non-empty, until a command name hands off to the next level.
 /// Initializes the matched command variant directly into `out_command`.
@@ -309,62 +385,27 @@ pub inline fn parseLevel(
     const names = comptime commandNames(commands);
     comptime @setEvalBranchQuota(options.evalQuota(names.len));
     const has_commands = names.len > 0;
-    const Union = if (has_commands) CommandUnion(commands) else void;
+    const raw_ptrs = packScopePtrs(scopes, ptrs);
 
-    while (sc.next(V.resolver)) |token| switch (token) {
-        .help => return ParseError.Help,
-        .end_options => {
-            if (has_commands) return fail(diag, null, null, null, ParseError.MissingCommand);
-            const start_idx = sc.i;
-            const rem = sc.takeRemaining();
-            if (positionals.len + rem.len > positionals.buf.len) {
-                const bad = positionals.buf.len - positionals.len;
-                return fail(diag, start_idx + bad, null, rem[bad], ParseError.TooManyPositionals);
-            }
-            if (rem.len > 0) {
-                @memcpy(positionals.buf[positionals.len..][0..rem.len], rem);
-                positionals.len += rem.len;
-            }
-            return;
-        },
-        .unknown => return failOption(diag, sc.args, sc.token_index, sc.last_short, null, ParseError.UnknownOption),
-        .option => |o| {
-            V.bind(ptrs, o.scope, o.id, o.negated, o.has_value, sc.value) catch |e|
-                return failOption(diag, sc.args, sc.token_index, sc.last_short, if (o.has_value) sc.value else null, e);
-        },
-        .positional => {
-            const pos_index = sc.token_index;
-            const pos_val = sc.args[pos_index];
-            if (!has_commands) {
-                positionals.append(pos_val) catch |e| return fail(diag, pos_index, null, pos_val, e);
-            } else {
-                const cmd_id = CommandLookup(Hooks, commands).find(pos_val) orelse
-                    return fail(diag, pos_index, null, pos_val, ParseError.UnknownCommand);
-                if (diag) |d| d.pushCommand(pos_val);
-                switch (cmd_id) {
-                    inline 0...names.len - 1 => |idx| {
-                        const name = names[idx];
-                        const child = @field(commands, name);
-                        out_command.* = @unionInit(Union, name, undefined);
-                        if (comptime !isBranch(child) and names.len <= 4) {
-                            const Opts = NodeOptions(child);
-                            initOptions(Opts, &@field(out_command.*, name));
-                            try parseLevel(Hooks, &.{ scopes[0], Opts }, .{}, .{ ptrs[0], &@field(out_command.*, name) }, sc, positionals, diag, {});
-                        } else {
-                            try parseCommand(Hooks, scopes[0], child, ptrs[0], sc, positionals, diag, &@field(out_command.*, name));
-                        }
-                        return .{
-                            .name = pos_val,
-                            .index = pos_index,
-                        };
-                    },
-                    else => unreachable,
-                }
-            }
-        },
-    };
+    if (!has_commands) {
+        return parseOptionsRuntime(&V.resolver, &V.field_tables, &raw_ptrs, sc, positionals, diag);
+    }
 
-    if (has_commands) return fail(diag, null, null, null, ParseError.MissingCommand) else return;
+    const Union = CommandUnion(commands);
+    const pos = try parseUntilCommand(&V.resolver, &V.field_tables, &raw_ptrs, sc, diag);
+    const cmd_id = CommandLookup(Hooks, commands).find(pos.name) orelse
+        return fail(diag, pos.index, null, pos.name, ParseError.UnknownCommand);
+    if (diag) |d| d.pushCommand(pos.name);
+    switch (cmd_id) {
+        inline 0...names.len - 1 => |idx| {
+            const name = names[idx];
+            const child = @field(commands, name);
+            out_command.* = @unionInit(Union, name, undefined);
+            try parseCommand(Hooks, scopes[0], child, ptrs[0], sc, positionals, diag, &@field(out_command.*, name));
+            return pos;
+        },
+        else => unreachable,
+    }
 }
 
 fn hasMultiField(comptime T: type) bool {

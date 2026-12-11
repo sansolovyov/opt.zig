@@ -447,27 +447,36 @@ pub fn SpellingTable(comptime entries: []const scanner.LongSlot, comptime strict
 // ---------------------------------------------------------------------------
 // Scopes and Views: per-scope validation + bind, composed into an O(1) `.rodata` View.
 
-/// One option struct compiled into per-scope lookup data and a `bind` function.
+/// One option struct compiled into per-scope lookup and field-descriptor tables in `.rodata`.
 /// Shared across every `View` that includes `S` (e.g. `Global` across all subcommands).
 pub fn Scope(comptime Hooks: type, comptime S: type) type {
     return struct {
         const strict: bool = isStrictKebab(Hooks);
         pub const all_specs: []const Spec = validateScope(specs(S, Hooks));
         pub const lookup: [all_specs.len]LookupEntry = buildLookup();
+        pub const field_descs: [all_specs.len]FieldDesc = buildFieldDescs();
 
-        const use_inline_long: bool = all_specs.len <= 12;
         const short_slots: [countShorts()]scanner.ShortSlot = buildShorts();
-        const long_entries: [countLongs()]scanner.LongSlot = buildLongs();
-        const LongTable = SpellingTable(&long_entries, strict);
+        const LongTable = SpellingTable(&buildLongs(), strict);
 
         pub fn scopeTable(comptime scope_idx: u8) scanner.ScopeTable {
             return .{
                 .scope = scope_idx,
                 .shorts = &short_slots,
-                .entries = if (use_inline_long) &long_entries else &.{},
                 .long_slots = &LongTable.slots,
                 .long_mask = LongTable.mask,
             };
+        }
+
+        fn buildFieldDescs() [all_specs.len]FieldDesc {
+            comptime {
+                @setEvalBranchQuota(evalQuota(all_specs.len));
+                var out: [all_specs.len]FieldDesc = undefined;
+                for (all_specs, 0..) |s, i| {
+                    out[i] = makeFieldDesc(S, Hooks, s);
+                }
+                return out;
+            }
         }
 
         fn buildLookup() [all_specs.len]LookupEntry {
@@ -557,40 +566,6 @@ pub fn Scope(comptime Hooks: type, comptime S: type) type {
                 }
                 return out;
             }
-        }
-
-        fn bindShared(ptr: *S, local_id: u16, negated: bool, has_value: bool, val_text: []const u8) ParseError!void {
-            comptime @setEvalBranchQuota(evalQuota(all_specs.len));
-            if (comptime all_specs.len == 0) unreachable;
-            switch (local_id) {
-                inline 0...all_specs.len - 1 => |i| {
-                    const s = all_specs[i];
-                    const field_ptr = fieldPtr(s, ptr);
-                    if (comptime s.negatable) {
-                        if (negated) return bindNegated(s, field_ptr, has_value);
-                    }
-                    return bindValue(Hooks, s, field_ptr, has_value, val_text);
-                },
-                else => unreachable,
-            }
-        }
-
-        pub inline fn bind(ptr: *S, local_id: u16, negated: bool, has_value: bool, val_text: []const u8) ParseError!void {
-            if (comptime all_specs.len == 0) unreachable;
-            if (comptime all_specs.len <= 8) {
-                switch (local_id) {
-                    inline 0...all_specs.len - 1 => |i| {
-                        const s = all_specs[i];
-                        const field_ptr = fieldPtr(s, ptr);
-                        if (comptime s.negatable) {
-                            if (negated) return bindNegated(s, field_ptr, has_value);
-                        }
-                        return bindValue(Hooks, s, field_ptr, has_value, val_text);
-                    },
-                    else => unreachable,
-                }
-            }
-            return bindShared(ptr, local_id, negated, has_value, val_text);
         }
     };
 }
@@ -717,6 +692,7 @@ pub fn View(comptime Hooks: type, comptime scopes: []const type) type {
         const strict: bool = isStrictKebab(Hooks);
         const validated: void = validateCross();
         const scope_tables: [countNonEmptyScopes()]scanner.ScopeTable = buildScopeTables();
+        pub const field_tables: [scopes.len][]const FieldDesc = buildFieldTables();
 
         pub const resolver: scanner.Resolver = .{
             .scopes = &scope_tables,
@@ -725,6 +701,17 @@ pub fn View(comptime Hooks: type, comptime scopes: []const type) type {
 
         pub fn validate() void {
             _ = validated;
+        }
+
+        fn buildFieldTables() [scopes.len][]const FieldDesc {
+            comptime {
+                _ = validated;
+                var out: [scopes.len][]const FieldDesc = undefined;
+                for (scopes, 0..) |S, i| {
+                    out[i] = &Scope(Hooks, S).field_descs;
+                }
+                return out;
+            }
         }
 
         fn countNonEmptyScopes() usize {
@@ -779,76 +766,246 @@ pub fn View(comptime Hooks: type, comptime scopes: []const type) type {
                 validateSpecList(&final);
             }
         }
-
-        pub inline fn bind(ptrs: Ptrs(scopes), scope_idx: u8, local_id: u16, negated: bool, has_value: bool, val_text: []const u8) ParseError!void {
-            if (comptime scopes.len == 0) unreachable;
-            switch (scope_idx) {
-                inline 0...scopes.len - 1 => |i| {
-                    return Scope(Hooks, scopes[i]).bind(ptrs[i], local_id, negated, has_value, val_text);
-                },
-                else => unreachable,
-            }
-        }
     };
 }
 
-fn fieldPtr(comptime s: Spec, root: anytype) *s.Field() {
-    const Root = @typeInfo(@TypeOf(root)).pointer.child;
-    return &@field(pathPtr(Root, root, s.parents).*, s.field);
+// ---------------------------------------------------------------------------
+// Table-driven field descriptors and non-generic runtime binder
+
+pub const BindFn = *const fn (dst: [*]u8, text: []const u8) ParseError!void;
+
+pub const FieldKind = enum(u8) {
+    flag_bool,
+    flag_opt_bool,
+    string,
+    opt_string,
+    u8,
+    u16,
+    u32,
+    u64,
+    usize,
+    i8,
+    i16,
+    i32,
+    i64,
+    isize,
+    opt_u8,
+    opt_u16,
+    opt_u32,
+    opt_u64,
+    opt_i32,
+    custom_fn,
+};
+
+/// Static descriptor stored in `.rodata` per option field.
+pub const FieldDesc = struct {
+    offset: usize,
+    field_size: u32,
+    kind: FieldKind,
+    /// Value bytes to copy into the field on `--no-x` (for negatable options).
+    no_value: ?*const anyopaque = null,
+    /// Value bytes to copy into the field on `--x` without a value (flags and `meta.flag_value`).
+    flag_value: ?*const anyopaque = null,
+    /// Type-deduplicated parser/writer for `.custom_fn`.
+    bind_fn: ?BindFn = null,
+};
+
+fn fieldOffset(comptime T: type, comptime parents: []const []const u8, comptime field: []const u8) usize {
+    if (parents.len == 0) return @offsetOf(T, field);
+    return @offsetOf(T, parents[0]) + fieldOffset(@FieldType(T, parents[0]), parents[1..], field);
 }
 
-fn pathPtr(comptime T: type, ptr: *T, comptime path: []const []const u8) *PathType(T, path) {
-    if (path.len == 0) return ptr;
-    return pathPtr(@FieldType(T, path[0]), &@field(ptr.*, path[0]), path[1..]);
+fn staticConstPtr(comptime T: type, comptime value: T) *const anyopaque {
+    const Holder = struct {
+        const val: T = value;
+    };
+    return @ptrCast(&Holder.val);
 }
 
-fn bindNegated(comptime s: Spec, ptr: *s.Field(), has_value: bool) ParseError!void {
-    // `--no-x=value` is meaningless.
-    if (has_value) return ParseError.InvalidValue;
-    if (comptime hasMeta(s.Owner, s.field, "no_value")) {
-        ptr.* = metaValue(s.Owner, s.field, "no_value");
-    } else if (comptime s.kind == .flag) {
-        // `?bool` is a tri-state: unset, `--x`, `--no-x`.
-        ptr.* = false;
-    } else if (comptime @typeInfo(s.Field()) == .optional) {
-        ptr.* = null;
-    } else unreachable; // the view never resolves `--no-x` for a non-negatable option
+fn builtinFieldKind(comptime F: type) ?FieldKind {
+    return if (F == []const u8)
+        .string
+    else if (F == ?[]const u8)
+        .opt_string
+    else if (F == u8)
+        .u8
+    else if (F == u16)
+        .u16
+    else if (F == u32)
+        .u32
+    else if (F == u64)
+        .u64
+    else if (F == usize)
+        .usize
+    else if (F == i8)
+        .i8
+    else if (F == i16)
+        .i16
+    else if (F == i32)
+        .i32
+    else if (F == i64)
+        .i64
+    else if (F == isize)
+        .isize
+    else if (F == ?u8)
+        .opt_u8
+    else if (F == ?u16)
+        .opt_u16
+    else if (F == ?u32)
+        .opt_u32
+    else if (F == ?u64)
+        .opt_u64
+    else if (F == ?i32)
+        .opt_i32
+    else
+        null;
 }
 
-fn bindValue(comptime Hooks: type, comptime s: Spec, ptr: *s.Field(), has_value: bool, text: []const u8) ParseError!void {
-    if (comptime s.kind == .flag) {
-        // Flags never take a value: `--verbose=false` is an error, not `true`.
-        if (has_value) return ParseError.InvalidValue;
-        ptr.* = true;
-        return;
-    }
-
-    if (!has_value) {
-        if (comptime hasMeta(s.Owner, s.field, "flag_value")) {
-            ptr.* = metaValue(s.Owner, s.field, "flag_value");
-            return;
+fn valueBinder(comptime Hooks: type, comptime F: type) BindFn {
+    return struct {
+        fn bind(dst: [*]u8, text: []const u8) ParseError!void {
+            const Value = if (@typeInfo(F) == .optional) @typeInfo(F).optional.child else F;
+            @as(*F, @ptrCast(@alignCast(dst))).* = try parseValue(Value, Hooks, text);
         }
-        return ParseError.MissingValue;
-    }
+    }.bind;
+}
 
-    switch (comptime s.kind) {
-        .flag => unreachable,
-        .value => ptr.* = if (comptime s.Value == []const u8 and !@hasDecl(Hooks, "decodeScalar"))
-            text
-        else
-            try parseValue(s.Value, Hooks, text),
-        .list => ptr.append(if (comptime s.Value == []const u8 and !@hasDecl(Hooks, "decodeScalar"))
-            text
-        else
-            try parseValue(s.Value, Hooks, text)) catch return ParseError.TooManyValues,
-        .custom => {
-            const result = metaValue(s.Owner, s.field, "parse")(text);
-            ptr.* = switch (@typeInfo(@TypeOf(result))) {
+fn listBinder(comptime Hooks: type, comptime ListType: type) BindFn {
+    return struct {
+        fn bind(dst: [*]u8, text: []const u8) ParseError!void {
+            const ptr: *ListType = @ptrCast(@alignCast(dst));
+            const item = if (comptime ListType.Item == []const u8 and !@hasDecl(Hooks, "decodeScalar"))
+                text
+            else
+                try parseValue(ListType.Item, Hooks, text);
+            ptr.append(item) catch return ParseError.TooManyValues;
+        }
+    }.bind;
+}
+
+fn customParseBinder(comptime F: type, comptime parse_fn: anytype) BindFn {
+    return struct {
+        fn bind(dst: [*]u8, text: []const u8) ParseError!void {
+            const result = parse_fn(text);
+            @as(*F, @ptrCast(@alignCast(dst))).* = switch (@typeInfo(@TypeOf(result))) {
                 .error_union => result catch return ParseError.InvalidValue,
                 .optional => result orelse return ParseError.InvalidValue,
                 else => result,
             };
-        },
+        }
+    }.bind;
+}
+
+fn makeFieldDesc(comptime Root: type, comptime Hooks: type, comptime s: Spec) FieldDesc {
+    comptime {
+        const F = s.Field();
+        const offset = fieldOffset(Root, s.parents, s.field);
+        const field_size: u32 = @intCast(@sizeOf(F));
+
+        const no_value: ?*const anyopaque = if (hasMeta(s.Owner, s.field, "no_value"))
+            staticConstPtr(F, metaValue(s.Owner, s.field, "no_value"))
+        else if (s.kind == .flag)
+            null
+        else if (@typeInfo(F) == .optional)
+            staticConstPtr(F, null)
+        else
+            null;
+
+        const flag_value: ?*const anyopaque = if (s.kind != .flag and hasMeta(s.Owner, s.field, "flag_value"))
+            staticConstPtr(F, metaValue(s.Owner, s.field, "flag_value"))
+        else
+            null;
+
+        const kind_and_fn: struct { FieldKind, ?BindFn } = switch (s.kind) {
+            .flag => .{ if (F == bool) .flag_bool else .flag_opt_bool, null },
+            .custom => .{ .custom_fn, customParseBinder(F, metaValue(s.Owner, s.field, "parse")) },
+            .list => .{ .custom_fn, listBinder(Hooks, F) },
+            .value => if (!@hasDecl(Hooks, "decodeScalar")) blk: {
+                if (builtinFieldKind(F)) |k| break :blk .{ k, null };
+                break :blk .{ .custom_fn, valueBinder(Hooks, F) };
+            } else .{ .custom_fn, valueBinder(Hooks, F) },
+        };
+
+        return .{
+            .offset = offset,
+            .field_size = field_size,
+            .kind = kind_and_fn[0],
+            .no_value = no_value,
+            .flag_value = flag_value,
+            .bind_fn = kind_and_fn[1],
+        };
+    }
+}
+
+inline fn parseUnsigned(comptime T: type, text: []const u8) ParseError!T {
+    const v = std.fmt.parseInt(u64, text, 0) catch return ParseError.InvalidValue;
+    return std.math.cast(T, v) orelse return ParseError.InvalidValue;
+}
+
+inline fn parseSigned(comptime T: type, text: []const u8) ParseError!T {
+    const v = std.fmt.parseInt(i64, text, 0) catch return ParseError.InvalidValue;
+    return std.math.cast(T, v) orelse return ParseError.InvalidValue;
+}
+
+/// Bind one parsed option token into the target struct using its `.rodata` `FieldDesc`.
+/// Non-generic so LLVM IR size is O(1) regardless of the number of option fields.
+pub fn bindField(base: [*]u8, desc: *const FieldDesc, negated: bool, has_value: bool, text: []const u8) ParseError!void {
+    const dst = base + desc.offset;
+    if (negated) {
+        // `--no-x=value` is meaningless.
+        if (has_value) return ParseError.InvalidValue;
+        if (desc.no_value) |src| {
+            if (desc.field_size > 0) {
+                @memcpy(dst[0..desc.field_size], @as([*]const u8, @ptrCast(src))[0..desc.field_size]);
+            }
+            return;
+        }
+        switch (desc.kind) {
+            .flag_bool => @as(*bool, @ptrCast(dst)).* = false,
+            .flag_opt_bool => @as(*?bool, @ptrCast(dst)).* = false,
+            else => unreachable,
+        }
+        return;
+    }
+    if (desc.kind == .flag_bool or desc.kind == .flag_opt_bool) {
+        // Flags never take a value: `--verbose=false` is an error, not `true`.
+        if (has_value) return ParseError.InvalidValue;
+        if (desc.kind == .flag_bool) {
+            @as(*bool, @ptrCast(dst)).* = true;
+        } else {
+            @as(*?bool, @ptrCast(dst)).* = true;
+        }
+        return;
+    }
+    if (!has_value) {
+        if (desc.flag_value) |src| {
+            if (desc.field_size > 0) {
+                @memcpy(dst[0..desc.field_size], @as([*]const u8, @ptrCast(src))[0..desc.field_size]);
+            }
+            return;
+        }
+        return ParseError.MissingValue;
+    }
+    switch (desc.kind) {
+        .flag_bool, .flag_opt_bool => unreachable,
+        .string => @as(*[]const u8, @ptrCast(@alignCast(dst))).* = text,
+        .opt_string => @as(*?[]const u8, @ptrCast(@alignCast(dst))).* = text,
+        .u8 => @as(*u8, @ptrCast(@alignCast(dst))).* = try parseUnsigned(u8, text),
+        .u16 => @as(*u16, @ptrCast(@alignCast(dst))).* = try parseUnsigned(u16, text),
+        .u32 => @as(*u32, @ptrCast(@alignCast(dst))).* = try parseUnsigned(u32, text),
+        .u64 => @as(*u64, @ptrCast(@alignCast(dst))).* = try parseUnsigned(u64, text),
+        .usize => @as(*usize, @ptrCast(@alignCast(dst))).* = try parseUnsigned(usize, text),
+        .i8 => @as(*i8, @ptrCast(@alignCast(dst))).* = try parseSigned(i8, text),
+        .i16 => @as(*i16, @ptrCast(@alignCast(dst))).* = try parseSigned(i16, text),
+        .i32 => @as(*i32, @ptrCast(@alignCast(dst))).* = try parseSigned(i32, text),
+        .i64 => @as(*i64, @ptrCast(@alignCast(dst))).* = try parseSigned(i64, text),
+        .isize => @as(*isize, @ptrCast(@alignCast(dst))).* = try parseSigned(isize, text),
+        .opt_u8 => @as(*?u8, @ptrCast(@alignCast(dst))).* = try parseUnsigned(u8, text),
+        .opt_u16 => @as(*?u16, @ptrCast(@alignCast(dst))).* = try parseUnsigned(u16, text),
+        .opt_u32 => @as(*?u32, @ptrCast(@alignCast(dst))).* = try parseUnsigned(u32, text),
+        .opt_u64 => @as(*?u64, @ptrCast(@alignCast(dst))).* = try parseUnsigned(u64, text),
+        .opt_i32 => @as(*?i32, @ptrCast(@alignCast(dst))).* = try parseSigned(i32, text),
+        .custom_fn => return desc.bind_fn.?(dst, text),
     }
 }
 
@@ -909,7 +1066,15 @@ pub fn parseValue(comptime T: type, comptime Hooks: type, text: []const u8) Pars
     if (T == []const u8) return text;
 
     switch (@typeInfo(T)) {
-        .int => return std.fmt.parseInt(T, text, 0) catch return ParseError.InvalidValue,
+        .int => |info| {
+            if (comptime info.bits <= 64) {
+                return if (comptime info.signedness == .unsigned)
+                    parseUnsigned(T, text)
+                else
+                    parseSigned(T, text);
+            }
+            return std.fmt.parseInt(T, text, 0) catch return ParseError.InvalidValue;
+        },
         .float => return std.fmt.parseFloat(T, text) catch return ParseError.InvalidValue,
         .@"enum" => return parseEnum(T, text) orelse return ParseError.InvalidValue,
         else => return ParseError.InvalidValue,
@@ -945,8 +1110,8 @@ fn parseEnum(comptime T: type, text: []const u8) ?T {
         }
         break :blk buf;
     };
-    inline for (entries) |e| {
-        if (matchComptime(false, e.name, text)) return e.value;
+    for (entries) |e| {
+        if (matchSpelling(false, e.name, text)) return e.value;
     }
     return null;
 }

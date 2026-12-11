@@ -35,7 +35,6 @@ const empty_long_slot = [_]LongSlot{.{}};
 pub const ScopeTable = struct {
     scope: u8 = 0,
     shorts: []const ShortSlot = &.{},
-    entries: []const LongSlot = &.{},
     long_slots: [*]const LongSlot = &empty_long_slot,
     long_mask: usize = 0,
 };
@@ -126,13 +125,7 @@ inline fn withScope(m: Match, scope: u8) Match {
     };
 }
 
-inline fn withScopeComptime(m: Match, comptime scope: u8) Match {
-    if (comptime scope == 0) return m;
-    return withScope(m, scope);
-}
-
-noinline fn probeLongSlots(comptime strict_kebab: bool, slots: [*]const LongSlot, mask: usize, text: []const u8) ?*const LongSlot {
-    const h = hashSpelling(strict_kebab, text);
+fn probeLongSlots(comptime strict_kebab: bool, slots: [*]const LongSlot, mask: usize, h: u32, text: []const u8) ?*const LongSlot {
     var idx: usize = h & mask;
     while (true) : (idx = (idx + 1) & mask) {
         const slot = &slots[idx];
@@ -146,51 +139,32 @@ pub const Resolver = struct {
     scopes: []const ScopeTable,
     strict_kebab: bool,
 
-    pub inline fn resolveLong(self: Resolver, text: []const u8) ?Match {
+    pub fn resolveLong(self: Resolver, text: []const u8) ?Match {
         if (text.len == 0) return null;
         if (eqlBytes(text, "help")) return .help;
-        for (self.scopes) |st| {
-            const hit = if (self.strict_kebab)
-                probeLongSlots(true, st.long_slots, st.long_mask, text)
-            else
-                probeLongSlots(false, st.long_slots, st.long_mask, text);
-            if (hit) |slot| return withScope(slot.match, st.scope);
-        }
-        return null;
-    }
-
-    pub inline fn resolveLongComptime(comptime self: Resolver, text: []const u8) ?Match {
-        if (text.len == 0) return null;
-        if (matchComptime(true, "help", text)) return .help;
-        inline for (self.scopes) |st| {
-            if (comptime st.entries.len > 0) {
-                inline for (st.entries) |e| {
-                    if (matchComptime(self.strict_kebab, e.name, text)) return withScopeComptime(e.match, st.scope);
+        if (self.strict_kebab) {
+            const h = hashSpelling(true, text);
+            for (self.scopes) |st| {
+                if (probeLongSlots(true, st.long_slots, st.long_mask, h, text)) |slot| {
+                    return withScope(slot.match, st.scope);
                 }
-            } else {
-                if (probeLongSlots(self.strict_kebab, st.long_slots, st.long_mask, text)) |slot| {
-                    return withScopeComptime(slot.match, st.scope);
+            }
+        } else {
+            const h = hashSpelling(false, text);
+            for (self.scopes) |st| {
+                if (probeLongSlots(false, st.long_slots, st.long_mask, h, text)) |slot| {
+                    return withScope(slot.match, st.scope);
                 }
             }
         }
         return null;
     }
 
-    pub inline fn resolveShort(self: Resolver, c: u8) ?Match {
+    pub fn resolveShort(self: Resolver, c: u8) ?Match {
         if (c == 'h') return .help;
         for (self.scopes) |st| {
             for (st.shorts) |s| {
                 if (s.byte == c) return .{ .option = .{ .id = s.id, .scope = st.scope, .mode = s.mode } };
-            }
-        }
-        return null;
-    }
-
-    pub inline fn resolveShortComptime(comptime self: Resolver, c: u8) ?Match {
-        if (c == 'h') return .help;
-        inline for (self.scopes) |st| {
-            inline for (st.shorts) |s| {
-                if (c == s.byte) return .{ .option = .{ .id = s.id, .scope = st.scope, .mode = s.mode } };
             }
         }
         return null;
@@ -272,7 +246,7 @@ pub const ArgScanner = struct {
         return self.args[self.i];
     }
 
-    pub inline fn next(self: *ArgScanner, comptime resolver: Resolver) ?Token {
+    pub fn next(self: *ArgScanner, resolver: *const Resolver) ?Token {
         while (self.i < self.args.len) {
             if (self.short_i != 0) return self.nextShort(resolver);
 
@@ -304,7 +278,7 @@ pub const ArgScanner = struct {
             self.i = index + 1;
             self.token_index = index;
 
-            const match = resolver.resolveLongComptime(typed) orelse return .unknown;
+            const match = resolver.resolveLong(typed) orelse return .unknown;
             switch (match) {
                 .help => return .help,
                 .option => |o| {
@@ -327,7 +301,7 @@ pub const ArgScanner = struct {
 
     /// One letter of a short bundle such as `-vdn`. A value-taking letter consumes the
     /// rest of the bundle (`-nfoo`) or, when required, the next argument.
-    inline fn nextShort(self: *ArgScanner, comptime resolver: Resolver) Token {
+    fn nextShort(self: *ArgScanner, resolver: *const Resolver) Token {
         const index = self.i;
         const arg = self.args[index];
         const c = arg[self.short_i];
@@ -335,7 +309,7 @@ pub const ArgScanner = struct {
         self.token_index = index;
         self.last_short = c;
 
-        const match = resolver.resolveShortComptime(c) orelse {
+        const match = resolver.resolveShort(c) orelse {
             self.endBundle();
             return .unknown;
         };
