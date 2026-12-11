@@ -415,24 +415,89 @@ pub fn kebab(comptime name: []const u8) []const u8 {
 // ---------------------------------------------------------------------------
 // Comptime open-addressed spelling table
 
-pub fn SpellingTable(comptime entries: []const scanner.LongSlot, comptime strict_kebab: bool) type {
+pub fn SpellingTable(comptime input: []const scanner.LongSlot, comptime strict_kebab: bool) type {
     return struct {
-        const cap: usize = std.math.ceilPowerOfTwoAssert(usize, @max(4, entries.len * 2));
-        pub const mask: usize = cap - 1;
-        pub const slots: [cap]scanner.LongSlot = buildSlots();
+        const cap: usize = if (input.len == 0)
+            1
+        else
+            std.math.ceilPowerOfTwoAssert(usize, @max(2, input.len + (input.len >> 1) + 1));
+        pub const mask: u32 = @intCast(cap - 1);
 
-        fn buildSlots() [cap]scanner.LongSlot {
+        const Built = struct {
+            names_len: usize,
+            entry_count: usize,
+            names_buf: [maxNamesLen()]u8,
+            entries_buf: [input.len]scanner.LongEntry,
+            buckets: [cap]u16,
+        };
+
+        fn maxNamesLen() usize {
             comptime {
-                @setEvalBranchQuota(evalQuota(entries.len));
-                var out: [cap]scanner.LongSlot = @splat(.{});
-                for (entries) |e| {
+                @setEvalBranchQuota(evalQuota(input.len));
+                var total: usize = 0;
+                for (input) |e| total += e.name.len;
+                return total;
+            }
+        }
+
+        const built: Built = build();
+        pub const names: [built.names_len]u8 = built.names_buf[0..built.names_len].*;
+        pub const entries: [built.entry_count]scanner.LongEntry = built.entries_buf[0..built.entry_count].*;
+        pub const buckets: [cap]u16 = built.buckets;
+
+        fn build() Built {
+            comptime {
+                if (input.len > std.math.maxInt(u16)) {
+                    @compileError("too many long option spellings in a single scope (max 65535)");
+                }
+                @setEvalBranchQuota(evalQuota(input.len));
+                var out: Built = .{
+                    .names_len = 0,
+                    .entry_count = 0,
+                    .names_buf = undefined,
+                    .entries_buf = undefined,
+                    .buckets = @splat(scanner.empty_bucket),
+                };
+                for (input) |e| {
+                    if (e.name.len > std.math.maxInt(u16)) {
+                        @compileError("option name too long: " ++ e.name);
+                    }
                     var idx: usize = scanner.hashSpelling(strict_kebab, e.name) & (cap - 1);
                     while (true) : (idx = (idx + 1) & (cap - 1)) {
-                        if (out[idx].name.len == 0) {
-                            out[idx] = e;
+                        const slot = out.buckets[idx];
+                        if (slot == scanner.empty_bucket) {
+                            if (out.names_len > std.math.maxInt(u24)) {
+                                @compileError("total option name bytes in a single scope exceed 16 MiB");
+                            }
+                            const off: u24 = @intCast(out.names_len);
+                            @memcpy(out.names_buf[out.names_len..][0..e.name.len], e.name);
+                            out.names_len += e.name.len;
+                            const entry: scanner.LongEntry = switch (e.match) {
+                                .option => |o| .{
+                                    .name_off = off,
+                                    .name_len = @intCast(e.name.len),
+                                    .id = o.id,
+                                    .mode = o.mode,
+                                    .negated = false,
+                                },
+                                .negated => |o| .{
+                                    .name_off = off,
+                                    .name_len = @intCast(e.name.len),
+                                    .id = o.id,
+                                    .mode = .none,
+                                    .negated = true,
+                                },
+                                .help => unreachable,
+                            };
+                            const entry_idx: u16 = @intCast(out.entry_count);
+                            out.entries_buf[entry_idx] = entry;
+                            out.entry_count += 1;
+                            out.buckets[idx] = entry_idx;
                             break;
                         }
-                        if (scanner.matchCanonical(strict_kebab, out[idx].name, e.name)) {
+                        const existing = out.entries_buf[slot];
+                        const existing_name = out.names_buf[existing.name_off..][0..existing.name_len];
+                        if (scanner.matchCanonical(strict_kebab, existing_name, e.name)) {
                             // Earlier entry wins (full option name over `--no-*`).
                             break;
                         }
@@ -463,7 +528,9 @@ pub fn Scope(comptime Hooks: type, comptime S: type) type {
             return .{
                 .scope = scope_idx,
                 .shorts = &short_slots,
-                .long_slots = &LongTable.slots,
+                .long_names = &LongTable.names,
+                .long_entries = &LongTable.entries,
+                .long_buckets = &LongTable.buckets,
                 .long_mask = LongTable.mask,
             };
         }
@@ -779,35 +846,26 @@ pub const FieldKind = enum(u8) {
     flag_opt_bool,
     string,
     opt_string,
-    u8,
-    u16,
-    u32,
-    u64,
-    usize,
-    i8,
-    i16,
-    i32,
-    i64,
-    isize,
-    opt_u8,
-    opt_u16,
-    opt_u32,
-    opt_u64,
-    opt_i32,
     custom_fn,
 };
 
-/// Static descriptor stored in `.rodata` per option field.
-pub const FieldDesc = struct {
-    offset: usize,
-    field_size: u32,
-    kind: FieldKind,
-    /// Value bytes to copy into the field on `--no-x` (for negatable options).
+/// Optional extra metadata for fields that have `no_value` or `flag_value` bytes.
+pub const FieldExtra = struct {
+    /// Value bytes to copy into the field on `--no-x` (for negatable non-flag options).
     no_value: ?*const anyopaque = null,
-    /// Value bytes to copy into the field on `--x` without a value (flags and `meta.flag_value`).
+    /// Value bytes to copy into the field on `--x` without a value (`meta.flag_value`).
     flag_value: ?*const anyopaque = null,
+    field_size: u32,
+};
+
+/// Static descriptor stored in `.rodata` per option field (24 bytes).
+pub const FieldDesc = struct {
+    offset: u32,
+    kind: FieldKind,
     /// Type-deduplicated parser/writer for `.custom_fn`.
     bind_fn: ?BindFn = null,
+    /// Present only when the field has `no_value` or `flag_value`.
+    extra: ?*const FieldExtra = null,
 };
 
 fn fieldOffset(comptime T: type, comptime parents: []const []const u8, comptime field: []const u8) usize {
@@ -827,57 +885,29 @@ fn builtinFieldKind(comptime F: type) ?FieldKind {
         .string
     else if (F == ?[]const u8)
         .opt_string
-    else if (F == u8)
-        .u8
-    else if (F == u16)
-        .u16
-    else if (F == u32)
-        .u32
-    else if (F == u64)
-        .u64
-    else if (F == usize)
-        .usize
-    else if (F == i8)
-        .i8
-    else if (F == i16)
-        .i16
-    else if (F == i32)
-        .i32
-    else if (F == i64)
-        .i64
-    else if (F == isize)
-        .isize
-    else if (F == ?u8)
-        .opt_u8
-    else if (F == ?u16)
-        .opt_u16
-    else if (F == ?u32)
-        .opt_u32
-    else if (F == ?u64)
-        .opt_u64
-    else if (F == ?i32)
-        .opt_i32
     else
         null;
 }
 
 fn valueBinder(comptime Hooks: type, comptime F: type) BindFn {
+    const EffectiveHooks = if (@hasDecl(Hooks, "decodeScalar")) Hooks else NoHooks;
     return struct {
         fn bind(dst: [*]u8, text: []const u8) ParseError!void {
             const Value = if (@typeInfo(F) == .optional) @typeInfo(F).optional.child else F;
-            @as(*F, @ptrCast(@alignCast(dst))).* = try parseValue(Value, Hooks, text);
+            @as(*F, @ptrCast(@alignCast(dst))).* = try parseValue(Value, EffectiveHooks, text);
         }
     }.bind;
 }
 
 fn listBinder(comptime Hooks: type, comptime ListType: type) BindFn {
+    const EffectiveHooks = if (@hasDecl(Hooks, "decodeScalar")) Hooks else NoHooks;
     return struct {
         fn bind(dst: [*]u8, text: []const u8) ParseError!void {
             const ptr: *ListType = @ptrCast(@alignCast(dst));
-            const item = if (comptime ListType.Item == []const u8 and !@hasDecl(Hooks, "decodeScalar"))
+            const item = if (comptime ListType.Item == []const u8 and !@hasDecl(EffectiveHooks, "decodeScalar"))
                 text
             else
-                try parseValue(ListType.Item, Hooks, text);
+                try parseValue(ListType.Item, EffectiveHooks, text);
             ptr.append(item) catch return ParseError.TooManyValues;
         }
     }.bind;
@@ -926,24 +956,41 @@ fn makeFieldDesc(comptime Root: type, comptime Hooks: type, comptime s: Spec) Fi
             } else .{ .custom_fn, valueBinder(Hooks, F) },
         };
 
+        const extra: ?*const FieldExtra = if (no_value != null or flag_value != null) blk: {
+            const Holder = struct {
+                const val: FieldExtra = .{
+                    .no_value = no_value,
+                    .flag_value = flag_value,
+                    .field_size = field_size,
+                };
+            };
+            break :blk &Holder.val;
+        } else null;
+
         return .{
-            .offset = offset,
-            .field_size = field_size,
+            .offset = @intCast(offset),
             .kind = kind_and_fn[0],
-            .no_value = no_value,
-            .flag_value = flag_value,
             .bind_fn = kind_and_fn[1],
+            .extra = extra,
         };
     }
 }
 
+noinline fn parseU64(text: []const u8) ParseError!u64 {
+    return std.fmt.parseInt(u64, text, 0) catch return ParseError.InvalidValue;
+}
+
+noinline fn parseI64(text: []const u8) ParseError!i64 {
+    return std.fmt.parseInt(i64, text, 0) catch return ParseError.InvalidValue;
+}
+
 inline fn parseUnsigned(comptime T: type, text: []const u8) ParseError!T {
-    const v = std.fmt.parseInt(u64, text, 0) catch return ParseError.InvalidValue;
+    const v = try parseU64(text);
     return std.math.cast(T, v) orelse return ParseError.InvalidValue;
 }
 
 inline fn parseSigned(comptime T: type, text: []const u8) ParseError!T {
-    const v = std.fmt.parseInt(i64, text, 0) catch return ParseError.InvalidValue;
+    const v = try parseI64(text);
     return std.math.cast(T, v) orelse return ParseError.InvalidValue;
 }
 
@@ -954,11 +1001,13 @@ pub fn bindField(base: [*]u8, desc: *const FieldDesc, negated: bool, has_value: 
     if (negated) {
         // `--no-x=value` is meaningless.
         if (has_value) return ParseError.InvalidValue;
-        if (desc.no_value) |src| {
-            if (desc.field_size > 0) {
-                @memcpy(dst[0..desc.field_size], @as([*]const u8, @ptrCast(src))[0..desc.field_size]);
+        if (desc.extra) |ex| {
+            if (ex.no_value) |src| {
+                if (ex.field_size > 0) {
+                    @memcpy(dst[0..ex.field_size], @as([*]const u8, @ptrCast(src))[0..ex.field_size]);
+                }
+                return;
             }
-            return;
         }
         switch (desc.kind) {
             .flag_bool => @as(*bool, @ptrCast(dst)).* = false,
@@ -978,11 +1027,13 @@ pub fn bindField(base: [*]u8, desc: *const FieldDesc, negated: bool, has_value: 
         return;
     }
     if (!has_value) {
-        if (desc.flag_value) |src| {
-            if (desc.field_size > 0) {
-                @memcpy(dst[0..desc.field_size], @as([*]const u8, @ptrCast(src))[0..desc.field_size]);
+        if (desc.extra) |ex| {
+            if (ex.flag_value) |src| {
+                if (ex.field_size > 0) {
+                    @memcpy(dst[0..ex.field_size], @as([*]const u8, @ptrCast(src))[0..ex.field_size]);
+                }
+                return;
             }
-            return;
         }
         return ParseError.MissingValue;
     }
@@ -990,21 +1041,6 @@ pub fn bindField(base: [*]u8, desc: *const FieldDesc, negated: bool, has_value: 
         .flag_bool, .flag_opt_bool => unreachable,
         .string => @as(*[]const u8, @ptrCast(@alignCast(dst))).* = text,
         .opt_string => @as(*?[]const u8, @ptrCast(@alignCast(dst))).* = text,
-        .u8 => @as(*u8, @ptrCast(@alignCast(dst))).* = try parseUnsigned(u8, text),
-        .u16 => @as(*u16, @ptrCast(@alignCast(dst))).* = try parseUnsigned(u16, text),
-        .u32 => @as(*u32, @ptrCast(@alignCast(dst))).* = try parseUnsigned(u32, text),
-        .u64 => @as(*u64, @ptrCast(@alignCast(dst))).* = try parseUnsigned(u64, text),
-        .usize => @as(*usize, @ptrCast(@alignCast(dst))).* = try parseUnsigned(usize, text),
-        .i8 => @as(*i8, @ptrCast(@alignCast(dst))).* = try parseSigned(i8, text),
-        .i16 => @as(*i16, @ptrCast(@alignCast(dst))).* = try parseSigned(i16, text),
-        .i32 => @as(*i32, @ptrCast(@alignCast(dst))).* = try parseSigned(i32, text),
-        .i64 => @as(*i64, @ptrCast(@alignCast(dst))).* = try parseSigned(i64, text),
-        .isize => @as(*isize, @ptrCast(@alignCast(dst))).* = try parseSigned(isize, text),
-        .opt_u8 => @as(*?u8, @ptrCast(@alignCast(dst))).* = try parseUnsigned(u8, text),
-        .opt_u16 => @as(*?u16, @ptrCast(@alignCast(dst))).* = try parseUnsigned(u16, text),
-        .opt_u32 => @as(*?u32, @ptrCast(@alignCast(dst))).* = try parseUnsigned(u32, text),
-        .opt_u64 => @as(*?u64, @ptrCast(@alignCast(dst))).* = try parseUnsigned(u64, text),
-        .opt_i32 => @as(*?i32, @ptrCast(@alignCast(dst))).* = try parseSigned(i32, text),
         .custom_fn => return desc.bind_fn.?(dst, text),
     }
 }

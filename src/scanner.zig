@@ -23,20 +23,34 @@ pub const ShortSlot = struct {
     id: u16,
 };
 
-/// One slot in a comptime long-option lookup table (`name.len == 0` is empty).
+/// Comptime input describing one long-option spelling for `SpellingTable`.
 pub const LongSlot = struct {
     name: []const u8 = "",
     match: Match = .help,
 };
 
-const empty_long_slot = [_]LongSlot{.{}};
+/// Compact 8-byte runtime entry in a dense long-option spelling table (zero pointers/relocations).
+pub const LongEntry = packed struct(u64) {
+    name_off: u24,
+    name_len: u16,
+    id: u16,
+    mode: ValueMode,
+    negated: bool,
+    _pad: u5 = 0,
+};
+
+pub const empty_bucket: u16 = std.math.maxInt(u16);
+const empty_buckets = [_]u16{empty_bucket};
+const empty_entries = [_]LongEntry{};
 
 /// Per-scope lookup tables shared across every `View` that includes the scope.
 pub const ScopeTable = struct {
     scope: u8 = 0,
     shorts: []const ShortSlot = &.{},
-    long_slots: [*]const LongSlot = &empty_long_slot,
-    long_mask: usize = 0,
+    long_names: [*]const u8 = "",
+    long_entries: [*]const LongEntry = &empty_entries,
+    long_buckets: [*]const u16 = &empty_buckets,
+    long_mask: u32 = 0,
 };
 
 pub inline fn normSep(strict_kebab: bool, c: u8) u8 {
@@ -117,20 +131,22 @@ pub inline fn matchCanonical(strict_kebab: bool, canonical: []const u8, text: []
     return true;
 }
 
-inline fn withScope(m: Match, scope: u8) Match {
-    return switch (m) {
-        .help => .help,
-        .option => |o| .{ .option = .{ .id = o.id, .scope = scope, .mode = o.mode } },
-        .negated => |o| .{ .negated = .{ .id = o.id, .scope = scope } },
-    };
-}
-
-fn probeLongSlots(comptime strict_kebab: bool, slots: [*]const LongSlot, mask: usize, h: u32, text: []const u8) ?*const LongSlot {
-    var idx: usize = h & mask;
+pub fn probeLongSlots(
+    strict_kebab: bool,
+    names: [*]const u8,
+    entries: [*]const LongEntry,
+    buckets: [*]const u16,
+    mask: u32,
+    h: u32,
+    text: []const u8,
+) ?LongEntry {
+    var idx: u32 = h & mask;
     while (true) : (idx = (idx + 1) & mask) {
-        const slot = &slots[idx];
-        if (slot.name.len == 0) return null;
-        if (matchCanonical(strict_kebab, slot.name, text)) return slot;
+        const slot = buckets[idx];
+        if (slot == empty_bucket) return null;
+        const entry = entries[slot];
+        const name = names[entry.name_off..][0..entry.name_len];
+        if (matchCanonical(strict_kebab, name, text)) return entry;
     }
 }
 
@@ -142,19 +158,13 @@ pub const Resolver = struct {
     pub fn resolveLong(self: Resolver, text: []const u8) ?Match {
         if (text.len == 0) return null;
         if (eqlBytes(text, "help")) return .help;
-        if (self.strict_kebab) {
-            const h = hashSpelling(true, text);
-            for (self.scopes) |st| {
-                if (probeLongSlots(true, st.long_slots, st.long_mask, h, text)) |slot| {
-                    return withScope(slot.match, st.scope);
-                }
-            }
-        } else {
-            const h = hashSpelling(false, text);
-            for (self.scopes) |st| {
-                if (probeLongSlots(false, st.long_slots, st.long_mask, h, text)) |slot| {
-                    return withScope(slot.match, st.scope);
-                }
+        const h = hashSpelling(self.strict_kebab, text);
+        for (self.scopes) |st| {
+            if (probeLongSlots(self.strict_kebab, st.long_names, st.long_entries, st.long_buckets, st.long_mask, h, text)) |entry| {
+                return if (entry.negated)
+                    .{ .negated = .{ .id = entry.id, .scope = st.scope } }
+                else
+                    .{ .option = .{ .id = entry.id, .scope = st.scope, .mode = entry.mode } };
             }
         }
         return null;
@@ -178,8 +188,11 @@ pub const OptionName = union(enum) {
 
     pub fn format(self: OptionName, w: *std.Io.Writer) std.Io.Writer.Error!void {
         switch (self) {
-            .long => |name| try w.print("--{s}", .{name}),
-            .short => |c| try w.print("-{c}", .{c}),
+            .long => |name| {
+                try w.writeAll("--");
+                try w.writeAll(name);
+            },
+            .short => |c| try w.writeAll(&.{ '-', c }),
         }
     }
 };

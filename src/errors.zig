@@ -54,12 +54,34 @@ pub const Diagnostics = struct {
         const option = self.option orelse OptionName{ .long = "" };
         const value = self.value orelse "";
         switch (err) {
-            error.UnknownOption => try w.print("unknown option {f}", .{option}),
-            error.MissingValue => try w.print("missing value for {f}", .{option}),
-            error.InvalidValue => try w.print("invalid value '{s}' for {f}", .{ value, option }),
-            error.TooManyValues => try w.print("too many values for {f}", .{option}),
-            error.TooManyPositionals => try w.print("unexpected argument '{s}'", .{value}),
-            error.UnknownCommand => try w.print("unknown command '{s}'", .{value}),
+            error.UnknownOption => {
+                try w.writeAll("unknown option ");
+                try option.format(w);
+            },
+            error.MissingValue => {
+                try w.writeAll("missing value for ");
+                try option.format(w);
+            },
+            error.InvalidValue => {
+                try w.writeAll("invalid value '");
+                try w.writeAll(value);
+                try w.writeAll("' for ");
+                try option.format(w);
+            },
+            error.TooManyValues => {
+                try w.writeAll("too many values for ");
+                try option.format(w);
+            },
+            error.TooManyPositionals => {
+                try w.writeAll("unexpected argument '");
+                try w.writeAll(value);
+                try w.writeByte('\'');
+            },
+            error.UnknownCommand => {
+                try w.writeAll("unknown command '");
+                try w.writeAll(value);
+                try w.writeByte('\'');
+            },
             error.MissingCommand => try w.writeAll("missing command"),
             error.Help => try w.writeAll("help requested"),
         }

@@ -281,12 +281,8 @@ pub fn CommandLookup(comptime Hooks: type, comptime commands: anytype) type {
             }
             if (text.len == 0) return null;
             const h = scanner.hashSpelling(strict, text);
-            var idx: usize = h & Table.mask;
-            while (true) : (idx = (idx + 1) & Table.mask) {
-                const slot = Table.slots[idx];
-                if (slot.name.len == 0) return null;
-                if (scanner.matchCanonical(strict, slot.name, text)) return slot.match.option.id;
-            }
+            const entry = scanner.probeLongSlots(strict, &Table.names, &Table.entries, &Table.buckets, Table.mask, h, text) orelse return null;
+            return entry.id;
         }
     };
 }

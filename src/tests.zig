@@ -2634,7 +2634,9 @@ test "FieldDesc table is static .rodata shared across Views and deduplicates Bin
     try std.testing.expectEqual(@as(usize, 4), V1.field_tables[0].len);
     try std.testing.expectEqual(@offsetOf(Global, "a"), V1.field_tables[0][0].offset);
     try std.testing.expectEqual(@offsetOf(Global, "b"), V1.field_tables[0][1].offset);
-    try std.testing.expectEqual(options.FieldKind.u16, V1.field_tables[0][0].kind);
+    try std.testing.expectEqual(options.FieldKind.custom_fn, V1.field_tables[0][0].kind);
+    try std.testing.expectEqual(options.FieldKind.custom_fn, V1.field_tables[0][1].kind);
+    try std.testing.expectEqual(V1.field_tables[0][0].bind_fn.?, V1.field_tables[0][1].bind_fn.?);
     try std.testing.expectEqual(options.FieldKind.flag_bool, V1.field_tables[0][2].kind);
     try std.testing.expectEqual(options.FieldKind.flag_opt_bool, V1.field_tables[0][3].kind);
 
@@ -2725,4 +2727,46 @@ test "table-driven binder handles zero-sized scopes/fields, integer bounds, and 
     try std.testing.expectError(ParseError.InvalidValue, parse(Opts, &o, &.{"--a-i8=128"}, &pos, &diag));
     try std.testing.expectError(ParseError.InvalidValue, parse(Opts, &o, &.{"--a-u12=4096"}, &pos, &diag));
     try std.testing.expectError(ParseError.InvalidValue, parse(Opts, &o, &.{"--only=other"}, &pos, &diag));
+}
+
+test "SpellingTable stores dense 8-byte LongEntry table and compact u16 buckets" {
+    try std.testing.expectEqual(@as(usize, 8), @sizeOf(scanner.LongEntry));
+
+    // Empty table has 1 empty bucket and 0 entries.
+    const EmptyTable = options.SpellingTable(&.{}, false);
+    try std.testing.expectEqual(@as(usize, 0), EmptyTable.entries.len);
+    try std.testing.expectEqual(@as(usize, 1), EmptyTable.buckets.len);
+    try std.testing.expectEqual(scanner.empty_bucket, EmptyTable.buckets[0]);
+    try std.testing.expectEqual(@as(?scanner.LongEntry, null), scanner.probeLongSlots(
+        false,
+        &EmptyTable.names,
+        &EmptyTable.entries,
+        &EmptyTable.buckets,
+        EmptyTable.mask,
+        scanner.hashSpelling(false, "anything"),
+        "anything",
+    ));
+
+    // 33 spellings -> 33 dense entries (264 B) + 64 u16 buckets (128 B) = 392 B (was 3,072 B).
+    const entries_33 = comptime blk: {
+        var buf: [33]scanner.LongSlot = undefined;
+        for (0..33) |i| {
+            buf[i] = .{
+                .name = std.fmt.comptimePrint("option-{d:0>2}", .{i}),
+                .match = .{ .option = .{ .id = @intCast(i), .mode = .required } },
+            };
+        }
+        break :blk buf;
+    };
+    const T33 = options.SpellingTable(&entries_33, false);
+    try std.testing.expectEqual(@as(usize, 33), T33.entries.len);
+    try std.testing.expectEqual(@as(usize, 64), T33.buckets.len);
+    try std.testing.expectEqual(@as(usize, 264), @sizeOf(@TypeOf(T33.entries)));
+    try std.testing.expectEqual(@as(usize, 128), @sizeOf(@TypeOf(T33.buckets)));
+    for (entries_33, 0..) |e, i| {
+        const h = scanner.hashSpelling(false, e.name);
+        const found = scanner.probeLongSlots(false, &T33.names, &T33.entries, &T33.buckets, T33.mask, h, e.name).?;
+        try std.testing.expectEqual(@as(u16, @intCast(i)), found.id);
+        try std.testing.expect(!found.negated);
+    }
 }
