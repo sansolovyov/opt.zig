@@ -1,5 +1,10 @@
 # Changelog
 
+## v0.4.3 - 2026-12-11
+
+- Replaced code-unrolled per-field option binding (`inline` switch over all fields in a scope) with static `.rodata` `FieldDesc` tables and non-generic runtime scanning/binding (`ArgScanner.next`, `options.bindField`, `parser.parseOptionsRuntime`), reducing CLI-layer LLVM IR to O(1) with respect to option count and speeding up compilation on large schemas.
+- Deduplicated integer parsing (`<= 64` bits) through shared `u64`/`i64` parsers, made float parsers lazy per type, and computed long-option spelling hashes once across all scopes in `Resolver.resolveLong`.
+
 ## v0.4.2 - 2026-12-10
 
 - Sped up runtime parsing (~3x faster than `v0.4.1`, ~2x faster than `v0.4.0`) with an inlined register-sized `ArgScanner`, shared per-scope O(1) `.rodata` spelling tables (`comptime`-unrolled for small scopes and command sets), register-passed option binding, bulk positional copying after `--`, and cold error-diagnostic paths.
